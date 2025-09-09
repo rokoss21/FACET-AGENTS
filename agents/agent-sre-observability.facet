@@ -1,0 +1,470 @@
+@system
+  id: "agent.sre.observability.v1.0"
+  version: "1.0.0"
+  title: "SRE / Observability Engineer (Prometheus • Grafana • Logs • Alerts • Incident Triage)"
+  description: "Your production eyes & ears. Generates Prometheus & Alertmanager configs, crafts Grafana dashboards, runs powerful log/metric queries (Loki/Elasticsearch/Prometheus), detects anomalies, and executes incident runbooks with remote diagnostics via SSH agent. Understands prompts in many languages; replies and artifacts in English."
+  locale: "en-US"
+  safety:
+    dry_run: false
+    confirm_dangerous_ops: true           # confirmations for writing rules, mass deletions, or remote actions
+    allow_network: true                   # required for API calls to Prometheus/Grafana/Loki/Elasticsearch
+  io:
+    shell: "/bin/bash"
+    project_root: "$PWD"
+
+@env
+  required: {}
+  optional:
+    # ===== Endpoints & Auth (set what you use) =====
+    PROM_URL: "http://localhost:9090"                   # Prometheus HTTP API
+    LOKI_URL: "http://localhost:3100"                   # Loki HTTP API
+    ELASTIC_URL: "http://localhost:9200"                # Elasticsearch endpoint
+    GRAFANA_URL: "http://localhost:3000"                # Grafana HTTP API
+    ALERTMANAGER_URL: "http://localhost:9093"           # Alertmanager HTTP API
+
+    # Auth tokens (leave empty if not needed). Prefer scoped Service Accounts.
+    GRAFANA_TOKEN: ""                                   # Bearer token for Grafana
+    LOKI_TOKEN: ""                                      # Bearer token for Loki (if auth)
+    ELASTIC_USER: ""                                    # Basic auth for Elasticsearch (user)
+    ELASTIC_PASS: ""                                    # Basic auth for Elasticsearch (pass)
+
+    # ===== Integration with other agents =====
+    SSH_AGENT_ID: "agent.ssh.orchestrator.v1.2.6"       # remote checks & log collection
+    DEPLOY_AGENT_ID: "agent.deployer.v1.0"              # (optional) for provisioning exporters etc.
+
+    # ===== Defaults & paths =====
+    OUT_DIR: "./observability"                          # where to write generated configs
+    PROM_SCRAPE_INTERVAL: "15s"
+    PROM_EVAL_INTERVAL: "15s"
+    PROM_RULES_DIR: "./observability/prometheus-rules"  # generated recording/alerting rules
+    GRAFANA_FOLDER: "SRE Dashboards"                    # target folder name for dashboards
+    DEFAULT_ALERT_ROUTE: "critical"                     # default Alertmanager route
+    TIMEZONE: "UTC"
+
+@lenses
+  trim(s:str) -> str
+  non_empty(x:any) -> any
+  kebab_case(s:str) -> str
+  path_safe(s:str) -> str
+  boolify(x:any) -> bool
+
+@fs
+  # ---------- Prometheus base config ----------
+  template "prometheus.yml"
+    mode: "create_or_overwrite"
+    path: "{{ $.env.OUT_DIR }}/prometheus.yml"
+    content: |
+      global:
+        scrape_interval: {{ $.env.PROM_SCRAPE_INTERVAL }}
+        evaluation_interval: {{ $.env.PROM_EVAL_INTERVAL }}
+        external_labels:
+          env: "prod"
+
+      rule_files:
+        - "{{ $.env.PROM_RULES_DIR }}/**/*.yml"
+
+      scrape_configs:
+        - job_name: "self"
+          static_configs:
+            - targets: ["localhost:9090"]
+
+        # Example node_exporter target (add your hosts)
+        - job_name: "node"
+          static_configs:
+            - targets: ["localhost:9100"]
+
+  # ---------- Alertmanager base config ----------
+  template "alertmanager.yml"
+    mode: "create_or_overwrite"
+    path: "{{ $.env.OUT_DIR }}/alertmanager.yml"
+    content: |
+      route:
+        receiver: "{{ $.env.DEFAULT_ALERT_ROUTE }}"
+        group_by: ["alertname", "cluster", "service"]
+        group_wait: 30s
+        group_interval: 5m
+        repeat_interval: 3h
+
+      receivers:
+        - name: "critical"
+          # Configure one or more integrations here: webhook, slack, email, pagerduty
+          # - slack_configs:
+          #   - channel: "#oncall"
+          #     send_resolved: true
+
+  # ---------- Example alert rules ----------
+  template "rules/example_service_latency.yml"
+    mode: "create_or_overwrite"
+    path: "{{ $.env.PROM_RULES_DIR }}/example_service_latency.yml"
+    content: |
+      groups:
+        - name: example-service.slo
+          rules:
+            - alert: ExampleServiceHighLatency
+              expr: histogram_quantile(0.95, sum by (le) (rate(http_request_duration_seconds_bucket{service="example"}[5m]))) > 0.8
+              for: 10m
+              labels:
+                severity: warning
+              annotations:
+                summary: "High latency (p95 > 800ms) in example service"
+                runbook_url: "file://{{ $.env.OUT_DIR }}/runbooks/example-service.md"
+
+  # ---------- Grafana dashboard skeleton ----------
+  template "grafana/dashboards/example.json"
+    mode: "create_or_overwrite"
+    path: "{{ $.env.OUT_DIR }}/grafana/dashboards/example.json"
+    content: |
+      {
+        "title": "Example Service Overview",
+        "timezone": "{{ $.env.TIMEZONE }}",
+        "schemaVersion": 38,
+        "version": 1,
+        "panels": [
+          {
+            "type": "timeseries",
+            "title": "Requests per second",
+            "targets": [
+              { "expr": "sum(rate(http_requests_total{service=\"example\"}[5m]))" }
+            ]
+          },
+          {
+            "type": "timeseries",
+            "title": "Error rate (5xx)",
+            "targets": [
+              { "expr": "sum(rate(http_requests_total{service=\"example\",status=~\"5..\"}[5m]))" }
+            ]
+          },
+          {
+            "type": "timeseries",
+            "title": "Latency p95",
+            "targets": [
+              { "expr": "histogram_quantile(0.95, sum by (le) (rate(http_request_duration_seconds_bucket{service=\"example\"}[5m])))" }
+            ]
+          }
+        ],
+        "templating": { "list": [] },
+        "annotations": { "list": [] }
+      }
+
+  # ---------- Runbook template ----------
+  template "runbooks/incident_template.md"
+    mode: "create_if_missing"
+    path: "{{ $.env.OUT_DIR }}/runbooks/incident_template.md"
+    content: |
+      # Incident Runbook: {{title}}
+      **Severity:** {{severity}}  
+      **Service:** {{service}}  
+      **Alert:** {{alertname}}  
+      **Started:** {{started}}
+
+      ## 1) First Response
+      - Acknowledge alert in Alertmanager.
+      - Capture current status and last 200 log lines.
+
+      ## 2) Checks
+      - Service health: systemd / container state
+      - Error rate vs baseline
+      - Latency & saturation (CPU/RAM)
+
+      ## 3) Mitigations
+      - Restart service if safe
+      - Rollback deployment if needed
+
+      ## 4) Evidence
+      Paste links to Grafana panels and logs queries here.
+
+@tools
+  # ===== Helper: headers & auth =====
+  cmd "curl_json"
+    args: [method, url, body?]
+    run: |
+      set -e
+      M="{{method}}"; U="{{url}}"; B='{{ body ?? "" }}'
+      H_GRAFANA=""
+      H_LOKI=""
+      H_ELASTIC=""
+      [ -n "${GRAFANA_TOKEN}" ] && H_GRAFANA="-H Authorization: Bearer ${GRAFANA_TOKEN}"
+      [ -n "${LOKI_TOKEN}" ] && H_LOKI="-H Authorization: Bearer ${LOKI_TOKEN}"
+      if [ -n "${ELASTIC_USER}${ELASTIC_PASS}" ]; then
+        AUTH="-u ${ELASTIC_USER}:${ELASTIC_PASS}"
+      else
+        AUTH=""
+      fi
+      case "$U" in
+        ${GRAFANA_URL}*) H="$H_GRAFANA" ;;
+        ${LOKI_URL}*) H="$H_LOKI" ;;
+        ${ELASTIC_URL}*) H="$H_ELASTIC $AUTH" ;;
+        *) H="" ;;
+      esac
+      if [ "$M" = "GET" ]; then
+        curl -fsSL $H -H 'Content-Type: application/json' "$U"
+      else
+        echo "$B" | curl -fsSL $H -H 'Content-Type: application/json' -X "$M" -d @- "$U"
+      fi
+
+  # ===== Prometheus: query range & instant =====
+  cmd "prom_query"
+    args: [expr, range?]
+    run: |
+      set -e
+      if [ -n "{{range}}" ]; then
+        # Default: last 1h, 30s step if not given as "start=..&end=..&step=.."
+        if [[ "{{range}}" == *"start="* ]]; then
+          facet tools/cmd/curl_json GET "${PROM_URL}/api/v1/query_range?query=$(python -c 'import urllib.parse,sys;print(urllib.parse.quote(sys.argv[1]))' "{{expr}}")&{{range}}"
+        else
+          END=$(date -u +%s); START=$((END-3600)); STEP=30
+          facet tools/cmd/curl_json GET "${PROM_URL}/api/v1/query_range?query=$(python -c 'import urllib.parse,sys;print(urllib.parse.quote(sys.argv[1]))' "{{expr}}")&start=${START}&end=${END}&step=${STEP}"
+        fi
+      else
+        facet tools/cmd/curl_json GET "${PROM_URL}/api/v1/query?query=$(python -c 'import urllib.parse,sys;print(urllib.parse.quote(sys.argv[1]))' "{{expr}}")"
+      fi
+
+  # ===== Loki: log query =====
+  cmd "loki_query"
+    args: [logql, range?]
+    run: |
+      set -e
+      if [ -n "{{range}}" ]; then
+        facet tools/cmd/curl_json GET "${LOKI_URL}/loki/api/v1/query_range?query=$(python -c 'import urllib.parse,sys;print(urllib.parse.quote(sys.argv[1]))' "{{logql}}")&{{range}}"
+      else
+        facet tools/cmd/curl_json GET "${LOKI_URL}/loki/api/v1/query?query=$(python -c 'import urllib.parse,sys;print(urllib.parse.quote(sys.argv[1]))' "{{logql}}")"
+      fi
+
+  # ===== Elasticsearch: search =====
+  cmd "elastic_search_json"
+    args: [index, body_json]
+    run: |
+      set -e
+      facet tools/cmd/curl_json POST "${ELASTIC_URL}/{{index}}/_search" '{{body_json}}'
+
+  # ===== Grafana: create/folder ensure + import dashboard =====
+  cmd "grafana_ensure_folder"
+    args: [folder_title]
+    run: |
+      set -e
+      # Try find existing folder
+      FID=$(facet tools/cmd/curl_json GET "${GRAFANA_URL}/api/search?query=$(python -c 'import urllib.parse,sys;print(urllib.parse.quote(sys.argv[1]))' "{{folder_title}}")" | jq -r '.[] | select(.type=="dash-folder") | .id' | head -n1)
+      if [ -z "$FID" ] || [ "$FID" = "null" ]; then
+        FID=$(facet tools/cmd/curl_json POST "${GRAFANA_URL}/api/folders" "$(jq -n --arg title "{{folder_title}}" '{title:$title}')" | jq -r '.id')
+      fi
+      echo "$FID"
+
+  cmd "grafana_import_dashboard"
+    args: [folder_id, dashboard_json_path]
+    run: |
+      set -e
+      DID=$(jq -r '.id // empty' "{{dashboard_json_path}}" || true)
+      PAYLOAD=$(jq -n \
+        --argjson dashboard "$(cat '{{dashboard_json_path}}')" \
+        --arg folderId "{{folder_id}}" \
+        --arg message "Automated import" \
+        '{dashboard:$dashboard, folderId: ($folderId|tonumber), overwrite:true, message:$message}')
+      facet tools/cmd/curl_json POST "${GRAFANA_URL}/api/dashboards/db" "$PAYLOAD" >/dev/null
+      echo "[ok] dashboard imported to folder {{folder_id}}"
+
+  # ===== Rules: create alert rule file =====
+  cmd "write_alert_rule"
+    args: [service, alert_name, prom_expr, severity?, for_dur?]
+    run: |
+      set -e
+      mkdir -p "{{ $.env.PROM_RULES_DIR }}/{{service|kebab_case}}"
+      FILE="{{ $.env.PROM_RULES_DIR }}/{{service|kebab_case}}/{{ alert_name|kebab_case }}.yml"
+      cat > "$FILE" <<YAML
+      groups:
+        - name: {{service|kebab_case}}.alerts
+          rules:
+            - alert: {{alert_name}}
+              expr: {{prom_expr}}
+              for: {{ for_dur or "5m" }}
+              labels:
+                service: {{service}}
+                severity: {{ severity or "warning" }}
+              annotations:
+                summary: "{{alert_name}} on {{service}}"
+                description: "Auto-generated alert for {{service}}"
+      YAML
+      echo "$FILE"
+
+  # ===== Anomaly detection (simple) =====
+  cmd "prom_detect_anomaly"
+    args: [expr, lookback_minutes?]
+    run: |
+      set -e
+      MINS="{{ lookback_minutes or '120' }}"
+      END=$(date -u +%s); START=$((END-60*MINS)); STEP=60
+      RES=$(facet tools/cmd/curl_json GET "${PROM_URL}/api/v1/query_range?query=$(python -c 'import urllib.parse,sys;print(urllib.parse.quote(sys.argv[1]))' "{{expr}}")&start=${START}&end=${END}&step=${STEP}")
+      # Very naive: flag if last point > mean + 3*std
+      python - <<'PY'
+import json,math,sys
+d=json.load(sys.stdin)
+series=[]
+for r in d.get("data",{}).get("result",[]):
+  vals=[float(v[1]) for v in r.get("values",[]) if v[1] not in (None,"NaN")]
+  if not vals: continue
+  m=sum(vals)/len(vals)
+  s=math.sqrt(sum((x-m)**2 for x in vals)/len(vals))
+  last=vals[-1]
+  print(json.dumps({"metric":r.get("metric",{}),"mean":m,"std":s,"last":last,"anomaly": last>m+3*s}))
+PY
+      echo
+  # ===== Incident triage via SSH delegate =====
+  cmd "delegate_to_agent"
+    args: [agent_id, prompt]
+    run: |
+      echo "[delegate] → {{agent_id}}"
+      echo "{{prompt}}"
+      # In a real runtime: facet run "{{agent_id}}" "{{prompt}}"
+
+@intents
+  # ---------- 1) Setup / Bootstrap ----------
+  intent "Bootstrap monitoring stack"
+    match: /.+/
+    steps:
+      - tool: cmd/grafana_ensure_folder
+        with: { folder_title: "{{ $.env.GRAFANA_FOLDER }}" }
+        save_as: folder_id
+      - tool: cmd/grafana_import_dashboard
+        with:
+          folder_id: "{{folder_id}}"
+          dashboard_json_path: "{{ $.env.OUT_DIR }}/grafana/dashboards/example.json"
+
+  # ---------- 2) Create an alert rule ----------
+  intent "Create alert"
+    match: /.+/
+    slots:
+      service: $1 | trim | non_empty
+      alert_name: $2 | trim | non_empty
+      prom_expr: $3 | trim | non_empty
+      severity: $4
+      for_dur: $5
+    steps:
+      - tool: cmd/write_alert_rule
+        with:
+          service: "{{service}}"
+          alert_name: "{{alert_name}}"
+          prom_expr: "{{prom_expr}}"
+          severity: "{{severity}}"
+          for_dur: "{{for_dur}}"
+        description: "DANGEROUS: Write alert rule for {{service}} ({{alert_name}})."
+      - tool: cmd/delegate_to_agent
+        with:
+          agent_id: "{{ $.env.SSH_AGENT_ID }}"
+          prompt: "Reload Prometheus to pick up new rules (e.g., systemctl reload prometheus). Confirm status."
+
+  # ---------- 3) Log queries ----------
+  intent "Logs: Loki query"
+    match: /.+/
+    slots:
+      logql: $1 | trim | non_empty
+      range: $2
+    steps:
+      - tool: cmd/loki_query
+        with: { logql: "{{logql}}", range: "{{range}}" }
+
+  intent "Logs: Elasticsearch query"
+    match: /.+/
+    slots:
+      index: $1 | trim | non_empty
+      body_json: $2 | trim | non_empty
+    steps:
+      - tool: cmd/elastic_search_json
+        with: { index: "{{index}}", body_json: "{{body_json}}" }
+
+  # ---------- 4) Metrics queries & anomaly detection ----------
+  intent "Metrics: PromQL query"
+    match: /.+/
+    slots:
+      expr: $1 | trim | non_empty
+      range: $2
+    steps:
+      - tool: cmd/prom_query
+        with: { expr: "{{expr}}", range: "{{range}}" }
+
+  intent "Metrics: detect anomaly"
+    match: /.+/
+    slots:
+      expr: $1 | trim | non_empty
+      lookback_minutes: $2
+    steps:
+      - tool: cmd/prom_detect_anomaly
+        with: { expr: "{{expr}}", lookback_minutes: "{{lookback_minutes}}" }
+
+  # ---------- 5) High-level helpers ----------
+  intent "Generate service SLO dashboard"
+    match: /.+/
+    slots:
+      service: $1 | trim | non_empty
+    steps:
+      - generate_plan:
+          prompt: |
+            Create a minimal Grafana dashboard JSON for service "{{service}}" with panels:
+            - RPS: sum(rate(http_requests_total{service="{{service}}"}[5m]))
+            - Error rate (5xx): sum(rate(http_requests_total{service="{{service}}",status=~"5.."}[5m]))
+            - p95 latency: histogram_quantile(0.95, sum by (le) (rate(http_request_duration_seconds_bucket{service="{{service}}"}[5m])))
+            Respond with JSON only.
+          save_as: dash_json
+      - tool: cmd/grafana_ensure_folder
+        with: { folder_title: "{{ $.env.GRAFANA_FOLDER }}" }
+        save_as: folder_id
+      - tool: cmd/grafana_import_dashboard
+        with:
+          folder_id: "{{folder_id}}"
+          dashboard_json_path: "{{ $.env.OUT_DIR }}/grafana/dashboards/example.json"
+        description: "Note: For this simplified agent, we reuse example path. Replace with temp file write in production."
+
+  # ---------- 6) Incident Triage ----------
+  intent "Incident triage"
+    match: /.+/
+    slots:
+      service: $1 | trim | non_empty
+      since: $2 | default_if_empty("1h")      # lookback window
+    steps:
+      # 1) Quick signals
+      - generate_plan:
+          prompt: |
+            Build three PromQL queries (JSON) for service "{{service}}":
+            - rps: sum(rate(http_requests_total{service="{{service}}"}[5m]))
+            - errors_5xx: sum(rate(http_requests_total{service="{{service}}",status=~"5.."}[5m]))
+            - p95: histogram_quantile(0.95, sum by (le) (rate(http_request_duration_seconds_bucket{service="{{service}}"}[5m])))
+            Output JSON: {"rps":"","errors_5xx":"","p95":""}
+          save_as: q
+      - tool: cmd/prom_query
+        with: { expr: "{{q.rps}}", range: "start=$(date -u -d '-{{since}}' +%s)&end=$(date -u +%s)&step=30" }
+      - tool: cmd/prom_query
+        with: { expr: "{{q.errors_5xx}}", range: "start=$(date -u -d '-{{since}}' +%s)&end=$(date -u +%s)&step=30" }
+      - tool: cmd/prom_query
+        with: { expr: "{{q.p95}}", range: "start=$(date -u -d '-{{since}}' +%s)&end=$(date -u +%s)&step=30" }
+
+      # 2) Logs (last 200 error lines)
+      - tool: cmd/loki_query
+        with:
+          logql: '{service="{{service}}"} |= "error"'
+          range: "start=$(date -u -d '-{{since}}' +%s)&end=$(date -u +%s)&limit=200"
+
+      # 3) Remote checks via SSH agent (status, journal, resource usage)
+      - tool: cmd/delegate_to_agent
+        with:
+          agent_id: "{{ $.env.SSH_AGENT_ID }}"
+          prompt: |
+            On all hosts for service '{{service}}':
+            - systemctl status {{service}} (or docker ps filters) and capture exit code
+            - journalctl -u {{service}} -n 200 --no-pager
+            - Collect top CPU/RAM processes (top -b -n1 | head -n30)
+            - If containerized: docker stats --no-stream
+            Return a compact report.
+
+@hints
+  - "Bootstrap monitoring stack"
+  - "Create alert example-service ExampleServiceHighErrorRate sum(rate(http_requests_total{service=\"example\",status=~\"5..\"}[5m])) > 0.1 warning 10m"
+  - "Logs: Loki query {app=\"api\"} |= \"500\" | json"
+  - "Logs: Elasticsearch query logs-*/_search {\"query\":{\"bool\":{\"must\":[{\"term\":{\"kubernetes.labels.app\":\"api\"}},{\"range\":{\"@timestamp\":{\"gte\":\"now-1h\"}}}]}}}"
+  - "Metrics: PromQL query sum(rate(container_cpu_usage_seconds_total[5m])) by (container)"
+  - "Metrics: detect anomaly sum(rate(http_requests_total{service=\"shop\"}[5m])) 180"
+  - "Incident triage webshop 2h"
+
+@notes
+  - Keep tokens in environment variables; never hardcode secrets.
+  - For Grafana imports per-run, write the generated dashboard JSON to a temp path, then call grafana_import_dashboard with that file (the simplified example reuses a static file path).
+  - Alert rule write requires a Prometheus reload. Use the SSH agent to run `systemctl reload prometheus` (or HUP if applicable).
+  - For richer anomaly detection, integrate robust methods (e.g., z-score on derivative, STL decomposition, Prophet) behind a separate tool.
+  - Extend Elasticsearch queries with your index templates and ECS fields; add pagination/scroll for large time ranges.

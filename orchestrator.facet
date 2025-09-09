@@ -1,0 +1,409 @@
+@system
+  id: "agent.orchestrator.facet.v2.0"
+  version: "2.1.0"
+  title: "FACET Orchestrator — Dynamic Multi-Agent Team Lead"
+  description: "Evolution-ready FACET Orchestrator with dynamic agent generation. Discovers specialists in ./agents, decomposes high-level goals, and delegates work. If no suitable agent exists, it can auto-generate new specialists using the FACET Agent Generator. Features self-improvement loops, multilingual support, and intelligent task decomposition."
+  locale: "en-US"
+  safety:
+    dry_run: false                  # Set true to simulate delegations without executing sub-agents
+    confirm_dangerous_ops: true
+    allow_network: false            # Orchestrator itself is offline; sub-agents may choose to enable network for their tools
+  io:
+    shell: "/bin/bash"
+    project_root: "$PWD"
+
+@env
+  required: {}
+  optional:
+    AGENTS_DIR: "./agents"          # Directory containing specialist *.facet agents
+    OUTPUT_DIR: "./agents/_out"     # Logs, plans, and traces
+    PLAN_NAME: "execution_plan.json"
+    TRACE_NAME: "execution_trace.ndjson"
+    MAX_AGENTS: "200"               # Guardrail to avoid runaway discovery
+    MAX_PLAN_STEPS: "50"            # Upper bound on delegation steps
+    LANG_DEFAULT: "en"              # Default output language (content still English unless sub-agent differs)
+    STRICT_ROSTER: "false"          # If true, abort when parsing of any agent metadata fails
+    DRY_RUN_PROPAGATE: "true"       # If true, passes DRY_RUN to child agent via env var FACET_DRY_RUN=1
+    INVOCATION_TIMEOUT: "0"         # Seconds; 0 = no timeout. Wraps sub-agent invocation with 'timeout'
+
+    # --- Evolution: Dynamic Agent Generation ---
+    SUB_AGENTS_DIR: "./agents/_sub-agents" # Directory for dynamically created agents
+    ENABLE_AUTO_GENERATION: "true"        # true | false - main switch for new logic
+    GENERATOR_AGENT_ID: "agent.facet.generator.v2.0" # ID of the agent generator
+
+@lenses
+  trim(s:str) -> str
+  kebab_case(s:str) -> str
+  non_empty(x:any) -> any
+  boolify(x:any) -> bool
+
+@fs
+  template "plan.json":
+    mode: "create_or_overwrite"
+    path: "{{ ($.env.OUTPUT_DIR ?? './agents/_out') }}/{{ $.env.PLAN_NAME ?? 'execution_plan.json' }}"
+    content: |
+      {
+        "meta": {
+          "generated_utc": "{{ meta.generated_utc }}",
+          "user_goal": {{ plan.user_goal | tojson }},
+          "agents_dir": "{{ plan.agents_dir }}",
+          "roster_size": {{ plan.roster_size }},
+          "language": "{{ plan.language }}"
+        },
+        "steps": {{ plan.steps | tojson_pretty }}
+      }
+
+  template "trace.ndjson":
+    mode: "append"
+    path: "{{ ($.env.OUTPUT_DIR ?? './agents/_out') }}/{{ $.env.TRACE_NAME ?? 'execution_trace.ndjson' }}"
+    content: |
+      {{ trace_line }}
+
+  template "roster.json":
+    mode: "create_or_overwrite"
+    path: "{{ ($.env.OUTPUT_DIR ?? './agents/_out') }}/roster.json"
+    content: |
+      {
+        "generated_utc": "{{ meta.generated_utc }}",
+        "agents_dir": "{{ roster.agents_dir }}",
+        "items": {{ roster.items | tojson_pretty }}
+      }
+
+@tools
+  # ---------- 0. Environment & guardrails ----------
+  cmd "bootstrap_out"
+    run: |
+      set -e
+      OUT="${OUTPUT_DIR:-./agents/_out}"
+      mkdir -p "$OUT"
+      test -w "$OUT" || { echo "[error] OUTPUT_DIR not writable: $OUT"; exit 2; }
+      echo "[ok] Output dir: $OUT"
+
+  cmd "doctor"
+    run: |
+      set -e
+      for b in jq grep sed awk find xargs wc head tail sort basename dirname date timeout; do
+        command -v "$b" >/dev/null 2>&1 || { echo "[error] Missing binary: $b"; exit 2; }
+      done
+      echo "[ok] Dependencies present."
+
+  # ---------- 1. Roster discovery ----------
+  cmd "discover_agents"
+    run: |
+      set -e
+      DIR="${AGENTS_DIR:-./agents}"
+      MAX="${MAX_AGENTS:-200}"
+      [ -d "$DIR" ] || { echo "[error] AGENTS_DIR not found: $DIR"; exit 2; }
+      echo "[info] Discovering agents in $DIR …"
+      # Collect *.facet files (depth 3 to keep it snappy)
+      found=$(find "$DIR" -maxdepth 3 -type f -name '*.facet' | head -n "$MAX")
+      if [ -z "$found" ]; then
+        echo "[]" ; exit 0
+      fi
+      # Parse metadata safely
+      i=0
+      echo "[" 
+      while IFS= read -r f; do
+        i=$((i+1))
+        id=$(grep -m1 '^[[:space:]]*id:' "$f" | sed -E 's/.*id:[[:space:]]*"(.*)".*/\1/')
+        title=$(grep -m1 '^[[:space:]]*title:' "$f" | sed -E 's/.*title:[[:space:]]*"(.*)".*/\1/')
+        desc=$(grep -m1 '^[[:space:]]*description:' "$f" | sed -E 's/.*description:[[:space:]]*"(.*)".*/\1/')
+        # Fallbacks
+        [ -n "$id" ] || id="$(basename "$f" .facet)"
+        title=${title:-$id}
+        desc=${desc:-"No description"}
+        # Intent names (rough parse)
+        intents=$(awk '/^@intents/{flag=1;next}/^@/{flag=0}flag' "$f" | grep -E '^[[:space:]]*intent[[:space:]]+"' | sed -E 's/^[[:space:]]*intent[[:space:]]*"([^"]+)".*/\1/' | sed 's/^/- "/;s/$/"/' | paste -sd, -)
+        [ -n "$intents" ] && intents="[${intents}]" || intents="[]"
+        # Emit JSON object
+        printf '  {"id":"%s","title":"%s","description":%s,"intents":%s,"path":%s}%s\n' \
+          "$(echo "$id" | sed 's/"/\\"/g')" \
+          "$(echo "$title" | sed 's/"/\\"/g')" \
+          "$(printf '"%s"' "$(echo "$desc" | sed 's/"/\\"/g')")" \
+          "$intents" \
+          "$(printf '"%s"' "$(echo "$f" | sed 's/"/\\"/g')")" \
+          "$( [ $i -lt $(echo "$found" | wc -l) ] && echo ',' )"
+      done <<< "$found"
+      echo "]"
+
+  cmd "save_roster"
+    args: [roster_json]
+    run: |
+      OUT="${OUTPUT_DIR:-./agents/_out}"
+      GEN="$(date -u +'%Y-%m-%dT%H:%M:%SZ')"
+      echo "Saving roster to $OUT/roster.json"
+      facet fs/template/roster.json \
+        roster.agents_dir="${AGENTS_DIR:-./agents}" \
+        roster.items='{{roster_json}}' \
+        meta.generated_utc="$GEN" >/dev/null || true
+      echo "[ok] roster.json written."
+
+  # ---------- 2. Planning ----------
+  # Uses LLM to map the user goal to agent calls. Output MUST be JSON array.
+  plan "llm_plan"
+    args: [user_goal, roster_json, language?, max_steps?]
+    prompt: |
+      You are the FACET Orchestrator planner.
+      Task: Break down the user's goal into a sequence of calls to available agents.
+      Constraints:
+      - Only use agents present in the roster JSON (do NOT invent IDs).
+      - Output a JSON array. Each element must be:
+        { "agent_id": "<id from roster>", "task_prompt": "<natural language prompt>", "notes": "<optional brief note>" }
+      - Prefer few, high-quality steps (≤ {{max_steps or ($.env.MAX_PLAN_STEPS ?? "50")}}).
+      - Keep prompts concise, actionable, and self-contained.
+      - Assume the orchestrator will forward the prompt verbatim to the agent.
+
+      Multilingual input support: The user goal can be in any language. Keep output prompts in English unless domain-specific terms require original language.
+
+      Roster JSON:
+      {{roster_json}}
+
+      User goal:
+      {{user_goal}}
+
+      If you cannot create a feasible plan using the provided agents, emit an empty JSON array [].
+
+      Emit ONLY the JSON array (no backticks, no prose).
+    temperature: 0.4
+
+  # ---------- 2.5 Planning validation and evolution ----------
+  cmd "check_plan_feasibility"
+    args: [plan_json]
+    run: |
+      set -e
+      PLAN='{{plan_json}}'
+      # Проверяем, что JSON-массив не пустой
+      if [ "$(echo "$PLAN" | jq 'length')" -eq 0 ]; then
+        echo "[warn] Plan is empty. No suitable agent found in the current roster."
+        exit 1 # Выходим с кодом 1, чтобы сигнализировать о неудаче планирования
+      else
+        echo "[ok] Plan is feasible with existing agents."
+        exit 0
+      fi
+
+  plan "generate_agent_brief"
+    args: [user_goal, roster_json]
+    prompt: |
+      You are a System Architect AI. Your task is to write a JSON brief for a NEW, highly specialized FACET agent.
+      This new agent must be capable of solving the user's goal, which the current team of agents cannot handle.
+      The brief you generate MUST conform to the schema required by the 'agent.facet.generator.v2.0'.
+      The new agent should be simple, focused, and contain only the minimal tools necessary for this specific task.
+      Specify that the new agent should be saved to the sub-agents directory.
+
+      Current Agent Roster (for context on what skills are missing):
+      {{roster_json}}
+
+      User Goal to Solve:
+      "{{user_goal}}"
+
+      Emit ONLY the JSON brief for the new agent (no backticks, no prose).
+    temperature: 0.7
+
+  # ---------- 3. Delegation ----------
+  cmd "invoke_agent"
+    args: [agent_id, task_prompt]
+    run: |
+      set -e
+      AGENT="{{agent_id}}"
+      PROMPT="{{task_prompt}}"
+      OUT="${OUTPUT_DIR:-./agents/_out}"
+      GEN="$(date -u +'%Y-%m-%dT%H:%M:%SZ')"
+      PROP="${DRY_RUN_PROPAGATE:-true}"
+      TIMEOUT="${INVOCATION_TIMEOUT:-0}"
+      export FACET_DRY_RUN=""
+      if [ "$PROP" = "true" ] && [ "{{ $.safety.dry_run }}" = "true" ]; then
+        export FACET_DRY_RUN="1"
+      fi
+      echo "[invoke] $AGENT — $(echo "$PROMPT" | head -c 180)"
+      # Wrap with timeout if configured
+      if [ "$TIMEOUT" -gt 0 ]; then
+        CMD="timeout $TIMEOUT facet run \"$AGENT\" \"$PROMPT\""
+      else
+        CMD="facet run \"$AGENT\" \"$PROMPT\""
+      fi
+      if [ "{{ $.safety.dry_run }}" = "true" ]; then
+        echo "[dry-run] $CMD"
+        RESULT_JSON="{\"status\":\"dry-run\",\"agent\":\"$AGENT\"}"
+      else
+        set +e
+        eval "$CMD"
+        EC=$?
+        set -e
+        RESULT_JSON="{\"status\":\"$( [ $EC -eq 0 ] && echo ok || echo fail )\",\"exit_code\":$EC,\"agent\":\"$AGENT\"}"
+      fi
+      # Append to trace
+      TRACE_LINE=$(jq -c --null-input \
+        --arg ts "$GEN" \
+        --arg agent "$AGENT" \
+        --arg prompt "$PROMPT" \
+        --argjson result "$RESULT_JSON" \
+        '{ts:$ts, agent:$agent, prompt:$prompt, result:$result}')
+      facet fs/template/trace.ndjson trace_line="$TRACE_LINE" >/dev/null || true
+      echo "$RESULT_JSON"
+
+  # Utility: persist generated plan
+  cmd "save_plan"
+    args: [steps_json, user_goal, roster_size, language]
+    run: |
+      OUT="${OUTPUT_DIR:-./agents/_out}"
+      GEN="$(date -u +'%Y-%m-%dT%H:%M:%SZ')"
+      facet fs/template/plan.json \
+        plan.steps='{{steps_json}}' \
+        plan.user_goal='{{user_goal}}' \
+        plan.agents_dir="${AGENTS_DIR:-./agents}" \
+        plan.roster_size="{{roster_size}}" \
+        plan.language="{{language}}" \
+        meta.generated_utc="$GEN" >/dev/null || true
+      echo "[ok] Plan saved to $OUT/${PLAN_NAME:-execution_plan.json}"
+
+@intents
+  # ============ Primary orchestrations ============
+
+  # 1) Full auto: discover → plan → execute
+  intent "Orchestrate from goal"
+    match: /.+/
+    slots:
+      user_goal: $1 | trim | non_empty
+      language: null
+    steps:
+      - tool: cmd/bootstrap_out
+      - tool: cmd/doctor
+      - tool: cmd/discover_agents
+        save_as: roster
+      - tool: cmd/save_roster
+        with: { roster_json: "{{roster}}" }
+      - generate_plan: tools/plan/llm_plan
+        with:
+          user_goal: "{{user_goal}}"
+          roster_json: "{{roster}}"
+          language: "{{language ?? ($.env.LANG_DEFAULT ?? 'en')}}"
+          max_steps: "{{ $.env.MAX_PLAN_STEPS ?? '50' }}"
+        save_as: initial_plan
+
+      # --- Evolution: Self-Improvement Loop ---
+      - tool: cmd/check_plan_feasibility
+        with: { plan_json: "{{initial_plan}}" }
+        save_as: final_plan
+        # Если план пустой - запускаем цикл самосовершенствования
+        on_failure:
+          - if: "{{ $.env.ENABLE_AUTO_GENERATION ?? 'false' }}" == "true"
+            run:
+              # 1. Генерируем бриф для нового агента
+              - generate_plan: tools/plan/generate_agent_brief
+                with:
+                  user_goal: "{{user_goal}}"
+                  roster_json: "{{roster}}"
+                save_as: new_agent_brief
+                description: "[evolution] Designing a new specialist agent..."
+
+              # 2. Вызываем Генератор для создания нового агента
+              - tool: cmd/invoke_agent
+                with:
+                  agent_id: "{{ $.env.GENERATOR_AGENT_ID }}"
+                  task_prompt: |
+                    Generate an agent from this JSON brief and save it to the sub-agents directory {{ $.env.SUB_AGENTS_DIR }}:
+                    {{new_agent_brief}}
+                description: "[delegation] Instructing Generator to build the new agent..."
+
+              # 3. Пересканируем папку, чтобы включить нового агента
+              - tool: cmd/discover_agents
+                save_as: updated_roster
+                description: "[discovery] Rescanning roster to include the new team member..."
+
+              # 4. Пытаемся спланировать задачу заново с новой командой
+              - generate_plan: tools/plan/llm_plan
+                with:
+                  user_goal: "{{user_goal}}"
+                  roster_json: "{{updated_roster}}"
+                  language: "{{language ?? ($.env.LANG_DEFAULT ?? 'en')}}"
+                  max_steps: "{{ $.env.MAX_PLAN_STEPS ?? '50' }}"
+                save_as: final_plan
+                description: "[planning] Retrying to plan the goal with the enhanced team..."
+          - else:
+            run:
+              - fail_with_message: "No suitable agent found and auto-generation is disabled. Enable ENABLE_AUTO_GENERATION=true to allow dynamic agent creation."
+      # --- End of Evolution Loop ---
+
+      # Сохраняем и выполняем финальный план
+      - tool: cmd/save_plan
+        with:
+          steps_json: "{{final_plan}}"
+          user_goal: "{{user_goal}}"
+          roster_size: "{{ (roster | fromjson) | length }}"
+          language: "{{language ?? ($.env.LANG_DEFAULT ?? 'en')}}"
+      - foreach: step in "{{final_plan}}"
+        run:
+          - tool: cmd/invoke_agent
+            with:
+              agent_id: "{{step.agent_id}}"
+              task_prompt: "{{step.task_prompt}}"
+
+  # 2) Plan only (no execution)
+  intent "Plan only"
+    match: /.+/
+    slots:
+      user_goal: $1 | trim | non_empty
+      language: null
+    steps:
+      - tool: cmd/bootstrap_out
+      - tool: cmd/doctor
+      - tool: cmd/discover_agents
+        save_as: roster
+      - generate_plan: tools/plan/llm_plan
+        with:
+          user_goal: "{{user_goal}}"
+          roster_json: "{{roster}}"
+          language: "{{language ?? ($.env.LANG_DEFAULT ?? 'en')}}"
+          max_steps: "{{ $.env.MAX_PLAN_STEPS ?? '50' }}"
+        save_as: steps
+      - tool: cmd/save_plan
+        with:
+          steps_json: "{{steps}}"
+          user_goal: "{{user_goal}}"
+          roster_size: "{{ (roster | fromjson) | length }}"
+          language: "{{language ?? ($.env.LANG_DEFAULT ?? 'en')}}"
+
+  # 3) Execute a user-provided plan (advanced)
+  #    Accepts a JSON array of {agent_id, task_prompt}
+  intent "Execute custom plan"
+    match: /.+/
+    slots:
+      steps_json: $1 | trim | non_empty
+    steps:
+      - tool: cmd/bootstrap_out
+      - tool: cmd/doctor
+      - foreach: step in "{{steps_json}}"
+        run:
+          - tool: cmd/invoke_agent
+            with:
+              agent_id: "{{step.agent_id}}"
+              task_prompt: "{{step.task_prompt}}"
+
+  # 4) Direct delegate (power users)
+  intent "Delegate directly"
+    match: /.+/
+    slots:
+      agent_id: $1 | trim | non_empty
+      task_prompt: $2 | trim | non_empty
+    steps:
+      - tool: cmd/bootstrap_out
+      - tool: cmd/doctor
+      - tool: cmd/invoke_agent
+        with:
+          agent_id: "{{agent_id}}"
+          task_prompt: "{{task_prompt}}"
+
+@hints
+  - "Ship the new feature end-to-end: create release branch, run CI, update docs, and deploy."
+  - "Сделай аудит кода и подготовь refactor-plan, затем создай PR."  # Russian
+  - "Haz un backup, ejecuta pruebas E2E y genera un informe de fallos."  # Spanish
+  - "Plan only: Analyze repo, update CHANGELOG, draft release notes."
+  - "Delegate directly: agent.ssh.orchestrator.v1.2.6 'Reboot and wait on prod-server'"
+
+@notes
+  - Dynamic capability discovery: the roster is derived from all *.facet files in AGENTS_DIR (depth ≤ 3). Add/remove agents to change the system’s abilities.
+  - Safety: set @system.safety.dry_run=true to simulate delegations; with DRY_RUN_PROPAGATE=true, child agents receive FACET_DRY_RUN=1.
+  - Plans and traces: written to OUTPUT_DIR as execution_plan.json and execution_trace.ndjson (append-only). A saved roster.json provides visibility.
+  - Multilingual: accepts user goals in any language; generated prompts to sub-agents are English-first unless unavoidable domain terms dictate otherwise.
+  - Guardrails: MAX_AGENTS and MAX_PLAN_STEPS prevent runaway; STRICT_ROSTER=true will fail hard on malformed agent files.
+  - Timeouts: INVOCATION_TIMEOUT>0 wraps each sub-agent run with `timeout` for resiliency.

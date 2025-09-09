@@ -1,0 +1,665 @@
+@system
+  id: "agent.ssh.orchestrator.v1.2.6"
+  version: "1.2.6"
+  title: "SSH Remote Orchestrator (sshpass)"
+  description: "Execute remote commands over SSH (password or key), transfer files (scp/rsync), manage systemd, Docker, logs, updates, firewall, and reboots. Jump host support, multi-host fan-out, one-shot deployments. Multilingual intent understanding, dry-run masking, and confirmations for dangerous ops. Enhanced with bastion in fan-out, non-interactive apt, recursive scp, systemd daemon-reload, SSH keep-alive, NODE_ENV export, cross-distro updates, robust error handling. Added BatchMode, preserve times, force classic scp, post-reboot wait, firewalld support, APT cleanup, port forwarding, and SOCKS proxy."
+  locale: "en-US"
+  safety:
+    dry_run: false                  # true => print the exact commands (secrets masked), do not execute
+    confirm_dangerous_ops: true     # confirm rm -rf, upgrades, firewall changes, reboot, etc.
+    allow_network: true
+  io:
+    shell: "/bin/bash"
+    project_root: "$PWD"
+
+@env
+  required: {}
+  optional:
+    # Defaults (can be overridden per intent with slots)
+    SSH_HOST: ""                    # e.g. 203.0.113.10 or my.host.com
+    SSH_USER: "root"
+    SSH_PORT: "22"
+    SSH_PASSWORD: ""                # if set, sshpass password auth is used
+    SSH_KEY_PATH: ""                # if set (and no password), key auth is used (ssh -i)
+    SSH_CONNECT_TIMEOUT: "10"       # seconds
+    SSH_STRICT_KNOWN_HOSTS: "false" # "true" => keep host key checks; "false" => disable for convenience
+    SUDO_PASSWORD: ""               # optional; if provided, remote sudo uses -S (non-interactive)
+
+    # Bastion / Jump host support
+    SSH_JUMP_HOST: ""               # bastion.example.com
+    SSH_JUMP_USER: ""               # defaults to SSH_USER if empty
+    SSH_JUMP_PORT: "22"
+
+    # Extra options (optional, advanced users)
+    SSH_OPTS_EXTRA: ""              # additional SSH options (e.g., "-o StrictHostKeyChecking=accept-new")
+    RSYNC_OPTS_EXTRA: ""            # additional rsync options (e.g., "--exclude=.git")
+    SCP_FORCE_CLASSIC: "false"      # "true" => add -O to scp to force legacy scp protocol
+
+@lenses
+  trim(s:str) -> str
+  non_empty(x:any) -> any
+  kebab_case(s:str) -> str
+  path_safe(s:str) -> str
+  boolify(x:any) -> bool
+  one_of(x:str, choices:list[str]) -> str
+  default_if_empty(s:str, d:str) -> str
+  mask_secret(s:str) -> str        # returns "***" if non-empty; otherwise returns as-is
+  to_int(x:any) -> int
+
+@fs
+  # Remote work is executed on the server; no local templates needed by default.
+
+@tools
+  # SSH tools
+  cmd "ensure-sshpass"
+    run: |
+      {{ $.safety.dry_run ? "echo [dry-run] which sshpass" : "which sshpass >/dev/null || { echo '[error] sshpass not found. Install: apt install sshpass'; exit 2; }" }}
+
+  # Core remote executor (SSH). Uses password (sshpass) if SSH_PASSWORD is set; otherwise key; otherwise agent's SSH.
+  cmd "ssh-exec"
+    args: [script, host?, user?, port?, password?, key_path?, sudo?:bool, pty?:bool]
+    run: |
+      HOST="{{ host ?? $.env.SSH_HOST }}"
+      USER="{{ user ?? $.env.SSH_USER ?? "root" }}"
+      PORT="{{ port ?? $.env.SSH_PORT ?? "22" }}"
+      PASS="{{ password ?? $.env.SSH_PASSWORD }}"
+      KEY="{{ key_path ?? $.env.SSH_KEY_PATH }}"
+      STRICT="{{ $.env.SSH_STRICT_KNOWN_HOSTS ?? "false" }}"
+      TIMEOUT="{{ $.env.SSH_CONNECT_TIMEOUT ?? "10" }}"
+      PTY="{{ (pty ?? false) ? "-tt" : "" }}"
+      [ -z "$HOST" ] && { echo "[error] SSH_HOST is not set and no host was provided."; exit 2; }
+
+      # Jump host support
+      JHOST="{{ $.env.SSH_JUMP_HOST }}"
+      JUSER="{{ $.env.SSH_JUMP_USER ?? USER }}"
+      JPORT="{{ $.env.SSH_JUMP_PORT ?? "22" }}"
+
+      OPTS="-p $PORT -o ConnectTimeout=$TIMEOUT -o ServerAliveInterval=30 -o ServerAliveCountMax=5 $( [ "$STRICT" = "true" ] || echo "-o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null" )"
+      EXTRA="{{ $.env.SSH_OPTS_EXTRA ?? "" }}"
+      [ -n "$EXTRA" ] && OPTS="$OPTS $EXTRA"
+      if [ -n "$JHOST" ]; then
+        OPTS="$OPTS -J ${JUSER}@${JHOST}:$JPORT"
+      fi
+      # BatchMode for key auth to prevent password prompts
+      [ -n "$KEY" ] && OPTS="$OPTS -o BatchMode=yes"
+
+      REMOTE_CMD='bash -lc "{{ script }}"'
+      if {{ sudo ?? false }}; then
+        if [ -n "{{ $.env.SUDO_PASSWORD }}" ]; then
+          REMOTE_CMD='bash -lc "echo {{ $.env.SUDO_PASSWORD }} | sudo -S -p \"\" bash -lc '\''{{ script }}'\''"'
+        else
+          REMOTE_CMD='bash -lc "sudo -n bash -lc '\''{{ script }}'\'' || bash -lc '\''{{ script }}'\''"'
+        fi
+      fi
+
+      if [ -n "$PASS" ]; then
+        command -v sshpass >/dev/null || { echo '[error] sshpass not found. Install: apt install sshpass'; exit 2; }
+        {{ $.safety.dry_run
+          ? 'echo [dry-run] sshpass -p ' + "{{ $.env.SSH_PASSWORD|mask_secret }}" + ' ssh '"$PTY $OPTS" "$USER@$HOST" "$REMOTE_CMD"
+          : 'sshpass -p "$PASS" ssh '"$PTY $OPTS" "$USER@$HOST" "$REMOTE_CMD" }}
+      elif [ -n "$KEY" ]; then
+        {{ $.safety.dry_run
+          ? 'echo [dry-run] ssh -i '"$KEY $PTY $OPTS" "$USER@$HOST" "$REMOTE_CMD"
+          : 'ssh -i "$KEY" '"$PTY $OPTS" "$USER@$HOST" "$REMOTE_CMD" }}
+      else
+        {{ $.safety.dry_run
+          ? 'echo [dry-run] ssh '"$PTY $OPTS" "$USER@$HOST" "$REMOTE_CMD"
+          : 'ssh '"$PTY $OPTS" "$USER@$HOST" "$REMOTE_CMD" }}
+      fi
+
+  # Upload: local -> remote (file or directory)
+  cmd "scp-put"
+    args: [local_path, remote_path, host?, user?, port?, password?, key_path?]
+    run: |
+      HOST="{{ host ?? $.env.SSH_HOST }}"
+      USER="{{ user ?? $.env.SSH_USER ?? "root" }}"
+      PORT="{{ port ?? $.env.SSH_PORT ?? "22" }}"
+      PASS="{{ password ?? $.env.SSH_PASSWORD }}"
+      KEY="{{ key_path ?? $.env.SSH_KEY_PATH }}"
+      [ -z "$HOST" ] && { echo "[error] SSH_HOST is not set."; exit 2; }
+
+      # Jump host support
+      JHOST="{{ $.env.SSH_JUMP_HOST }}"
+      JUSER="{{ $.env.SSH_JUMP_USER ?? USER }}"
+      JPORT="{{ $.env.SSH_JUMP_PORT ?? "22" }}"
+
+      OPTS="-P $PORT -o ServerAliveInterval=30 -o ServerAliveCountMax=5 $( [ "{{ $.env.SSH_STRICT_KNOWN_HOSTS ?? "false" }}" = "true" ] || echo "-o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null" )"
+      EXTRA="{{ $.env.SSH_OPTS_EXTRA ?? "" }}"
+      [ -n "$EXTRA" ] && OPTS="$OPTS $EXTRA"
+      if [ -n "$JHOST" ]; then
+        OPTS="$OPTS -o ProxyJump=${JUSER}@${JHOST}:$JPORT"
+      fi
+      # BatchMode for key auth and force classic scp if needed
+      [ -n "$KEY" ] && OPTS="$OPTS -o BatchMode=yes"
+      [ "{{ $.env.SCP_FORCE_CLASSIC ?? "false" }}" = "true" ] && OPTS="$OPTS -O"
+
+      if [ -n "$PASS" ]; then
+        command -v sshpass >/dev/null || { echo '[error] sshpass not found. Install: apt install sshpass'; exit 2; }
+        {{ $.safety.dry_run
+          ? 'echo [dry-run] sshpass -p ' + "{{ $.env.SSH_PASSWORD|mask_secret }}" + ' scp -rp '"$OPTS" '"{{local_path}}" "$USER@$HOST:{{remote_path}}"'
+          : 'sshpass -p "$PASS" scp -rp '"$OPTS" "{{local_path}}" "$USER@$HOST:{{remote_path}}" }}
+      elif [ -n "$KEY" ]; then
+        {{ $.safety.dry_run
+          ? 'echo [dry-run] scp -i "$KEY" -rp $OPTS "{{local_path}}" "$USER@$HOST:{{remote_path}}"'
+          : 'scp -i "$KEY" -rp $OPTS "{{local_path}}" "$USER@$HOST:{{remote_path}}"' }}
+      else
+        {{ $.safety.dry_run
+          ? 'echo [dry-run] scp -rp $OPTS "{{local_path}}" "$USER@$HOST:{{remote_path}}"'
+          : 'scp -rp $OPTS "{{local_path}}" "$USER@$HOST:{{remote_path}}"' }}
+      fi
+
+  # Download: remote -> local
+  cmd "scp-get"
+    args: [remote_path, local_path, host?, user?, port?, password?, key_path?]
+    run: |
+      HOST="{{ host ?? $.env.SSH_HOST }}"
+      USER="{{ user ?? $.env.SSH_USER ?? "root" }}"
+      PORT="{{ port ?? $.env.SSH_PORT ?? "22" }}"
+      PASS="{{ password ?? $.env.SSH_PASSWORD }}"
+      KEY="{{ key_path ?? $.env.SSH_KEY_PATH }}"
+      [ -z "$HOST" ] && { echo "[error] SSH_HOST is not set."; exit 2; }
+
+      # Jump host support
+      JHOST="{{ $.env.SSH_JUMP_HOST }}"
+      JUSER="{{ $.env.SSH_JUMP_USER ?? USER }}"
+      JPORT="{{ $.env.SSH_JUMP_PORT ?? "22" }}"
+
+      OPTS="-P $PORT -o ServerAliveInterval=30 -o ServerAliveCountMax=5 $( [ "{{ $.env.SSH_STRICT_KNOWN_HOSTS ?? "false" }}" = "true" ] || echo "-o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null" ) {{ $.env.SSH_OPTS_EXTRA ?? "" }}"
+      if [ -n "$JHOST" ]; then
+        OPTS="$OPTS -o ProxyJump=${JUSER}@${JHOST}:$JPORT"
+      fi
+
+      if [ -n "$PASS" ]; then
+        command -v sshpass >/dev/null || { echo '[error] sshpass not found. Install: apt install sshpass'; exit 2; }
+        {{ $.safety.dry_run
+          ? 'echo [dry-run] sshpass -p ' + "{{ $.env.SSH_PASSWORD|mask_secret }}" + ' scp -rp '"$OPTS" '"$USER@$HOST:{{remote_path}}" "{{local_path}}"'
+          : 'sshpass -p "$PASS" scp -rp '"$OPTS" "$USER@$HOST:{{remote_path}}" "{{local_path}}" }}
+      elif [ -n "$KEY" ]; then
+        {{ $.safety.dry_run
+          ? 'echo [dry-run] scp -i "$KEY" -rp $OPTS "$USER@$HOST:{{remote_path}}" "{{local_path}}"'
+          : 'scp -i "$KEY" -rp $OPTS "$USER@$HOST:{{remote_path}}" "{{local_path}}"' }}
+      else
+        {{ $.safety.dry_run
+          ? 'echo [dry-run] scp -rp $OPTS "$USER@$HOST:{{remote_path}}" "{{local_path}}"'
+          : 'scp -rp $OPTS "$USER@$HOST:{{remote_path}}" "{{local_path}}"' }}
+      fi
+
+  # Sync directories via rsync over SSH
+  cmd "rsync-sync"
+    args: [local_dir, remote_dir, host?, user?, port?, password?, key_path?]
+    run: |
+      HOST="{{ host ?? $.env.SSH_HOST }}"
+      USER="{{ user ?? $.env.SSH_USER ?? "root" }}"
+      PORT="{{ port ?? $.env.SSH_PORT ?? "22" }}"
+      PASS="{{ password ?? $.env.SSH_PASSWORD }}"
+      KEY="{{ key_path ?? $.env.SSH_KEY_PATH }}"
+      [ -z "$HOST" ] && { echo "[error] SSH_HOST is not set."; exit 2; }
+
+      # Jump host support
+      JHOST="{{ $.env.SSH_JUMP_HOST }}"
+      JUSER="{{ $.env.SSH_JUMP_USER ?? USER }}"
+      JPORT="{{ $.env.SSH_JUMP_PORT ?? "22" }}"
+
+      SSHCMD="ssh -p $PORT -o ServerAliveInterval=30 -o ServerAliveCountMax=5 $( [ "{{ $.env.SSH_STRICT_KNOWN_HOSTS ?? "false" }}" = "true" ] || echo "-o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null" ) {{ $.env.SSH_OPTS_EXTRA ?? "" }}"
+      [ -n "$JHOST" ] && SSHCMD="$SSHCMD -J ${JUSER}@${JHOST}:$JPORT"
+      [ -n "$KEY" ] && SSHCMD="$SSHCMD -i $KEY"
+
+      if [ -n "$PASS" ]; then
+        command -v sshpass >/dev/null || { echo '[error] sshpass not found. Install: apt install sshpass'; exit 2; }
+        {{ $.safety.dry_run
+          ? 'echo [dry-run] rsync -azP --timeout=30 {{ $.env.RSYNC_OPTS_EXTRA ?? "" }} -e "sshpass -p ' + "{{ $.env.SSH_PASSWORD|mask_secret }}" + ' '"$SSHCMD"'" "{{local_dir}}/" "$USER@$HOST:{{remote_dir}}/"'
+          : 'rsync -azP --timeout=30 {{ $.env.RSYNC_OPTS_EXTRA ?? "" }} -e "sshpass -p $PASS '"$SSHCMD"'" "{{local_dir}}/" "$USER@$HOST:{{remote_dir}}/"' }}
+      else
+        {{ $.safety.dry_run
+          ? 'echo [dry-run] rsync -azP --timeout=30 {{ $.env.RSYNC_OPTS_EXTRA ?? "" }} -e "'"$SSHCMD"'" "{{local_dir}}/" "$USER@$HOST:{{remote_dir}}/"'
+          : 'rsync -azP --timeout=30 {{ $.env.RSYNC_OPTS_EXTRA ?? "" }} -e "'"$SSHCMD"'" "{{local_dir}}/" "$USER@$HOST:{{remote_dir}}/"' }}
+      fi
+
+  # Wait for SSH to come back after reboot
+  cmd "wait-ssh"
+    args: [host?, user?, port?]
+    run: |
+      HOST="{{ host ?? $.env.SSH_HOST }}"
+      USER="{{ user ?? $.env.SSH_USER ?? "root" }}"
+      PORT="{{ port ?? $.env.SSH_PORT ?? "22" }}"
+      [ -z "$HOST" ] && { echo "[error] SSH_HOST is not set."; exit 2; }
+      echo "[info] Waiting for SSH to come back on $HOST..."
+      for i in $(seq 1 60); do
+        if ssh -o BatchMode=yes -o ConnectTimeout=2 -p "$PORT" "$USER@$HOST" 'echo ok' >/dev/null 2>&1; then
+          echo "[info] SSH is back."; exit 0
+        fi
+        sleep 2
+      done
+      echo "[error] Timeout waiting for SSH on $HOST."; exit 1
+
+  # Multi-host execution (fan-out)
+  cmd "ssh-exec-multi"
+    args: [script, hosts_csv, user?, port?, password?, key_path?, sudo?:bool, parallel?:int]
+    run: |
+      HOSTS="{{hosts_csv}}"
+      PAR={{ parallel ?? 5 }}
+      [ "$PAR" -gt 20 ] && { echo "[warn] parallel=$PAR is high; consider 5–20."; }
+      IFS=',' read -r -a ARR <<< "$HOSTS"
+      for H in "${ARR[@]}"; do echo "$H"; done | xargs -I{} -P $PAR bash -lc '
+        H="{}"
+        {{ $.safety.dry_run
+          ? "echo [dry-run] target=$H"
+          : ":" }}
+        '"$(cat <<'BASH'
+        USER="{{ user ?? $.env.SSH_USER ?? "root" }}"
+        PORT="{{ port ?? $.env.SSH_PORT ?? "22" }}"
+        PASS="{{ password ?? $.env.SSH_PASSWORD }}"
+        KEY="{{ key_path ?? $.env.SSH_KEY_PATH }}"
+        STRICT="{{ $.env.SSH_STRICT_KNOWN_HOSTS ?? "false" }}"
+        TIMEOUT="{{ $.env.SSH_CONNECT_TIMEOUT ?? "10" }}"
+
+        # Jump host support for multi-host operations
+        JHOST="{{ $.env.SSH_JUMP_HOST }}"
+        JUSER="{{ $.env.SSH_JUMP_USER ?? USER }}"
+        JPORT="{{ $.env.SSH_JUMP_PORT ?? "22" }}"
+
+        OPTS="-p $PORT -o ConnectTimeout=$TIMEOUT -o ServerAliveInterval=30 -o ServerAliveCountMax=5 $( [ "$STRICT" = "true" ] || echo "-o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null" ) {{ $.env.SSH_OPTS_EXTRA ?? "" }}"
+        [ -n "$JHOST" ] && OPTS="$OPTS -J ${JUSER}@${JHOST}:$JPORT"
+        REMOTE_CMD='bash -lc "{{ script }}"'
+        if {{ sudo ?? false }}; then
+          if [ -n "{{ $.env.SUDO_PASSWORD }}" ]; then
+            REMOTE_CMD='bash -lc "echo {{ $.env.SUDO_PASSWORD }} | sudo -S -p \"\" bash -lc '\''{{ script }}'\''"'
+          else
+            REMOTE_CMD='bash -lc "sudo -n bash -lc '\''{{ script }}'\'' || bash -lc '\''{{ script }}'\''"'
+          fi
+        fi
+        if [ -n "$PASS" ]; then
+          {{ $.safety.dry_run
+            ? 'echo [dry-run] sshpass -p ' + "{{ $.env.SSH_PASSWORD|mask_secret }}" + ' ssh '"$OPTS" "$USER@$H" "$REMOTE_CMD"
+            : 'sshpass -p "$PASS" ssh '"$OPTS" "$USER@$H" "$REMOTE_CMD" }}
+        elif [ -n "$KEY" ]; then
+          {{ $.safety.dry_run
+            ? 'echo [dry-run] ssh -i '"$KEY $OPTS" "$USER@$H" "$REMOTE_CMD"
+            : 'ssh -i "$KEY" '"$OPTS" "$USER@$H" "$REMOTE_CMD" }}
+        else
+          {{ $.safety.dry_run
+            ? 'echo [dry-run] ssh '"$OPTS" "$USER@$H" "$REMOTE_CMD"
+            : 'ssh '"$OPTS" "$USER@$H" "$REMOTE_CMD" }}
+        fi
+BASH
+)"'
+
+@intents
+  # IMPORTANT: Intents deliberately use broad matches (/.+/) so the AI layer can interpret commands in ANY language.
+  # Provide the meaning (run command, upload file, restart service, etc.) in natural language; slots are normalized by lenses.
+
+  # 0) Connectivity
+  intent "Test connection"
+    match: /.+/
+    slots:
+      host: null
+      user: null
+      port: null
+    steps:
+      - tool: cmd/ssh-exec
+        with: { script: "whoami && uname -a && echo OK", host: "{{host}}", user: "{{user}}", port: "{{port}}" }
+
+  intent "Run remote command"
+    match: /.+/
+    slots:
+      script: $1 | trim | non_empty
+      host: null
+      user: null
+      port: null
+      sudo: null
+    steps:
+      - tool: cmd/ssh-exec
+        with: { script: "{{script}}", host: "{{host}}", user: "{{user}}", port: "{{port}}", sudo: "{{sudo}}" }
+
+  # 1) Files
+  intent "Upload file or directory"
+    match: /.+/
+    slots:
+      local: $1 | trim | non_empty
+      remote: $2 | trim | non_empty
+      host: $3
+    steps:
+      - tool: cmd/scp-put
+        with: { local_path: "{{local}}", remote_path: "{{remote}}", host: "{{host}}" }
+
+  intent "Download file or directory"
+    match: /.+/
+    slots:
+      remote: $1 | trim | non_empty
+      local: $2 | trim | non_empty
+      host: $3
+    steps:
+      - tool: cmd/scp-get
+        with: { remote_path: "{{remote}}", local_path: "{{local}}", host: "{{host}}" }
+
+  intent "Sync directory (rsync)"
+    match: /.+/
+    slots:
+      local_dir: $1 | trim | non_empty
+      remote_dir: $2 | trim | non_empty
+      host: $3
+    steps:
+      - tool: cmd/rsync-sync
+        with: { local_dir: "{{local_dir}}", remote_dir: "{{remote_dir}}", host: "{{host}}" }
+
+  # 2) systemd & logs
+  intent "Systemd service control"
+    match: /.+/
+    slots:
+      action: $1 | one_of(["start","stop","restart","status","enable","disable"])
+      unit: $2 | trim | non_empty
+    steps:
+      - tool: cmd/ssh-exec
+        with:
+          script: |
+            if [ "{{action}}" = "enable" ] || [ "{{action}}" = "disable" ]; then
+              systemctl daemon-reload
+            fi
+            systemctl {{action}} {{unit}}
+          sudo: true
+
+  intent "Tail service logs"
+    match: /.+/
+    slots:
+      unit: $1 | trim | non_empty
+      lines: $2 | default_if_empty("200")
+    steps:
+      - tool: cmd/ssh-exec
+        with:
+          script: |
+            if systemctl list-units --type=service | grep -q '{{unit}}'; then
+              journalctl -u {{unit}} -n {{lines}} --no-pager
+            else
+              echo "Warning: service {{unit}} not listed in systemd units" >&2
+              journalctl -n {{lines}} --no-pager
+            fi
+          sudo: true
+
+  # 3) Docker
+  intent "Docker compose up"
+    match: /.+/
+    slots:
+      dir: $1
+    steps:
+      - tool: cmd/ssh-exec
+        with: { script: "cd {{dir ?? '.'}} && docker compose up -d", sudo: true }
+
+  intent "Docker ps"
+    match: /.+/
+    steps:
+      - tool: cmd/ssh-exec
+        with: { script: "docker ps --format 'table {{'{{'}}.Names{{'}}'}}\\t{{'{{'}}.Image{{'}}'}}\\t{{'{{'}}.Status{{'}}'}}'", sudo: true }
+
+  intent "Docker restart container"
+    match: /.+/
+    slots:
+      name: $1 | trim | non_empty
+    steps:
+      - tool: cmd/ssh-exec
+        with: { script: "docker restart {{name}}", sudo: true }
+
+  # 4) Maintenance & security
+  intent "Update system (APT)"
+    match: /.+/
+    steps:
+      - tool: cmd/ssh-exec
+        with:
+          script: |
+            export DEBIAN_FRONTEND=noninteractive
+            apt-get update
+            apt-get -y -o Dpkg::Options::=--force-confnew upgrade
+            # Optional: uncomment for full distribution upgrade
+            # apt-get -y -o Dpkg::Options::=--force-confnew dist-upgrade
+            # Cleanup after upgrade
+            apt-get -y autoremove && apt-get -y clean || true
+          sudo: true
+        description: "DANGEROUS: System packages will be upgraded. Proceed?"
+
+  intent "Update system (auto)"
+    match: /.+/
+    steps:
+      - tool: cmd/ssh-exec
+        with:
+          script: |
+            if command -v apt-get >/dev/null; then
+              export DEBIAN_FRONTEND=noninteractive
+              apt-get update && apt-get -y -o Dpkg::Options::=--force-confnew upgrade
+            elif command -v dnf >/dev/null; then
+              dnf -y upgrade --refresh
+            elif command -v yum >/dev/null; then
+              yum -y update
+            elif command -v apk >/dev/null; then
+              apk update && apk upgrade
+            else
+              echo "Unknown package manager" >&2; exit 2
+            fi
+          sudo: true
+        description: "DANGEROUS: System packages will be upgraded. Proceed?"
+
+  intent "Free disk space info"
+    match: /.+/
+    steps:
+      - tool: cmd/ssh-exec
+        with: { script: "df -h && echo '----' && du -h -d1 / | sort -h", sudo: true }
+
+  intent "Create directory"
+    match: /.+/
+    slots:
+      path: $1 | trim | non_empty
+    steps:
+      - tool: cmd/ssh-exec
+        with: { script: "mkdir -p {{path}}", sudo: true }
+
+  intent "Remove path recursively"
+    match: /.+/
+    slots:
+      path: $1 | trim | non_empty
+    steps:
+      - tool: cmd/ssh-exec
+        with: { script: "rm -rf -- {{path}}", sudo: true }
+        description: "DANGEROUS: rm -rf {{path}} on remote host. Are you sure?"
+
+  intent "Firewall allow port (UFW)"
+    match: /.+/
+    slots:
+      port: $1
+      proto: $2 | default_if_empty("tcp")
+    steps:
+      - tool: cmd/ssh-exec
+        with: { script: "ufw allow {{port}}/{{proto}} && ufw reload", sudo: true }
+        description: "DANGEROUS: Firewall will be modified. Proceed?"
+
+  intent "Firewall allow port (firewalld)"
+    match: /.+/
+    slots:
+      port: $1
+      proto: $2 | default_if_empty("tcp")
+    steps:
+      - tool: cmd/ssh-exec
+        with:
+          script: |
+            firewall-cmd --add-port={{port}}/{{proto}} --permanent
+            firewall-cmd --reload
+          sudo: true
+        description: "DANGEROUS: Firewall will be modified (firewalld). Proceed?"
+
+  intent "Reboot server"
+    match: /.+/
+    steps:
+      - tool: cmd/ssh-exec
+        with: { script: "reboot", sudo: true, pty: true }
+        description: "DANGEROUS: Remote server will reboot. Proceed?"
+
+  intent "Reboot and wait"
+    match: /.+/
+    steps:
+      - tool: cmd/ssh-exec
+        with: { script: "reboot", sudo: true, pty: true }
+        description: "DANGEROUS: Remote server will reboot. Proceed?"
+      - tool: cmd/wait-ssh
+
+  # === TUNNELING & PROXY ===
+
+  intent "SSH local port forward"
+    match: /.+/
+    slots:
+      local_port: $1 | non_empty
+      remote_host: $2 | default_if_empty("127.0.0.1")
+      remote_port: $3 | non_empty
+      host: $4
+    steps:
+      - tool: cmd/ssh-exec
+        with:
+          script: |
+            echo 'Run locally: ssh -N -L {{local_port}}:{{remote_host}}:{{remote_port}} {{ $.env.SSH_USER ?? "root" }}@{{host ?? $.env.SSH_HOST}} -p {{ $.env.SSH_PORT ?? "22" }}'
+            echo 'This will create a local tunnel to remote service'
+
+  intent "SSH SOCKS proxy"
+    match: /.+/
+    slots:
+      local_socks_port: $1 | default_if_empty("1080")
+      host: $2
+    steps:
+      - tool: cmd/ssh-exec
+        with:
+          script: |
+            echo 'Run locally: ssh -N -D {{local_socks_port}} {{ $.env.SSH_USER ?? "root" }}@{{host ?? $.env.SSH_HOST}} -p {{ $.env.SSH_PORT ?? "22" }}'
+            echo 'This will create a SOCKS5 proxy through SSH tunnel'
+
+  # === NEW FEATURES v1.2 ===
+
+  intent "Deploy web app (Node)"
+    match: /.+/
+    slots:
+      build_dir: $1    # e.g. ./dist or ./.next or ./build
+      remote_dir: $2   # e.g. /var/www/app
+      service: $3      # e.g. app.service
+      node_env: $4 | default_if_empty("production")
+    steps:
+      # 1) Sync build artifacts (preserve perms, delete removed)
+      - tool: cmd/rsync-sync
+        with: { local_dir: "{{build_dir}}", remote_dir: "{{remote_dir}}" }
+
+      # 2) Install production deps (pnpm/npm/yarn — выбери своё)
+      - tool: cmd/ssh-exec
+        with:
+          script: |
+            cd {{remote_dir}} \
+            && export NODE_ENV="{{node_env}}" \
+            && npm ci --omit=dev
+          sudo: true
+
+      # 3) Optional: DB migrations (раскомментируй под свой раннер)
+      # - tool: cmd/ssh-exec
+      #   with: { script: "cd {{remote_dir}} && npm run migrate", sudo: true }
+
+      # 4) Restart systemd service
+      - tool: cmd/ssh-exec
+        with: { script: "systemctl restart {{service}} && systemctl --no-pager --full status {{service}} | sed -n '1,30p'", sudo: true }
+        description: "DANGEROUS: Service {{service}} will be restarted. Proceed?"
+
+  intent "Run on multiple hosts"
+    match: /.+/
+    slots:
+      script: $1 | trim | non_empty
+      hosts_csv: $2 | trim | non_empty        # e.g. "10.0.0.1,10.0.0.2,10.0.0.3"
+      parallel: $3
+    steps:
+      - tool: cmd/ssh-exec-multi
+        with: { script: "{{script}}", hosts_csv: "{{hosts_csv}}", parallel: "{{parallel}}" }
+
+@hints
+  - "Test connection to 203.0.113.10 as ubuntu"
+  - "Run: ls -lah /var/www on my.host.com as root"
+  - "Upload ./dist to /var/www/app on 203.0.113.10"
+  - "Download /var/log/syslog to ./logs from my.host.com"
+  - "Sync ./public to /srv/www/public on 203.0.113.10"
+  - "Systemd restart nginx"
+  - "Logs nginx last 300"
+  - "Docker compose up in /srv/app"
+  - "Docker restart my-container"
+  - "Update system apt"
+  - "UFW allow 443/tcp"
+  - "rm -rf /tmp/old-cache"
+  - "Reboot"
+
+  # === NEW FEATURES v1.2 ===
+  - "Deploy ./.next to /var/www/app as app.service"
+  - "Run 'uptime' on 10.0.0.1,10.0.0.2,10.0.0.3 parallel 3"
+  - "Deploy ./build to /srv/myapp as myapp.service"
+  - "Run: 'df -h' on 10.0.0.5 via bastion.example.com"
+  - "Run: 'systemctl restart nginx' on 203.0.113.10 as ubuntu (sudo)"
+
+  # === ADVANCED USAGE EXAMPLES ===
+  - "Run: 'uptime' on prod-web-01,prod-web-02 with custom SSH options"
+  - "Sync ./app to /var/www excluding node_modules via bastion"
+  - "Deploy ./build to /srv/app as myapp.service with keep-alive"
+
+  # === CROSS-DISTRO USAGE ===
+  - "Update system auto on centos-server"  # Uses yum/dnf
+  - "Update system auto on alpine-server"  # Uses apk
+  - "Update system auto on ubuntu-server"  # Uses apt-get
+
+  # === ADVANCED FEATURES ===
+  - "Reboot and wait on prod-server"  # Waits for SSH to come back
+  - "Firewall allow port 443 firewalld on rhel-server"  # RHEL/CentOS firewall
+  - "SSH local port forward 8080 db-server 5432 prod-db"  # Port tunneling
+  - "SSH SOCKS proxy 1080 bastion-server"  # SOCKS5 proxy creation
+  - "SCP_FORCE_CLASSIC=true"  # For OpenSSH 9+ scp compatibility
+
+@notes
+  - Intents use broad matches so the AI can interpret requests in ANY language; slots are normalized via lenses.
+  - Auth priority: SSH_PASSWORD (sshpass) > SSH_KEY_PATH > agent’s SSH defaults.
+  - In dry_run, secrets are masked and commands are echoed exactly for safe rehearsal.
+  - Sudo: if SUDO_PASSWORD is set, use non-interactive sudo (-S); otherwise try -n and fall back.
+
+  # === NEW FEATURES v1.2 ===
+  - Jump host support: Set SSH_JUMP_HOST for bastion/proxy connections via SSH -J
+  - Multi-host fan-out: Run commands on multiple servers in parallel (up to 5 concurrent)
+  - One-shot deployment: Deploy Node.js apps with build sync, deps install, and service restart
+  - Enhanced security: All new features respect dry_run and confirm dangerous operations
+
+  # === ENHANCEMENTS v1.2.1 ===
+  - Bastion in fan-out: Jump host support for multi-host operations
+  - Non-interactive apt: DEBIAN_FRONTEND=noninteractive prevents debconf prompts
+  - Recursive scp: Automatic -r flag for directory uploads/downloads
+  - SSH tools validation: ensure-sshpass checks for required dependencies
+  - Systemd daemon-reload: Automatic reload for enable/disable operations
+  - Enhanced hints: Examples with bastion and sudo usage
+
+  # === ENHANCEMENTS v1.2.2 ===
+  - Cross-platform scp flags: Proper -i "key" -r ordering for all platforms
+  - Inline dependency checks: Real sshpass validation before execution
+  - Jump host in rsync: ProxyJump support for rsync operations
+  - Pure bash systemd: No Jinja syntax, pure bash conditionals
+  - Enhanced apt script: Multi-line format with optional dist-upgrade
+
+  # === ENHANCEMENTS v1.2.3 ===
+  - SSH keep-alive: ServerAliveInterval=30, ServerAliveCountMax=5 for long sessions
+  - SSH_OPTS_EXTRA: Custom SSH options (e.g., "-o StrictHostKeyChecking=accept-new")
+  - RSYNC_OPTS_EXTRA: Custom rsync options (e.g., "--exclude=.git")
+  - Advanced customization: Environment-based configuration for power users
+
+  # === ENHANCEMENTS v1.2.4 ===
+  - NODE_ENV export: Proper environment variable in deployments
+  - Safe SSH_OPTS_EXTRA: Non-empty check prevents malformed commands
+  - Rsync timeout: --timeout=30 prevents hanging operations
+  - Cross-distro updates: Auto-detects apt/dnf/yum/apk package managers
+  - Systemd logs resilience: Fallback for missing services
+  - Fan-out warnings: Alerts for high parallel values (>20)
+
+  # === CRITICAL FIXES v1.2.5 ===
+  - SCP variable substitution: Fixed bash variable expansion in scp commands
+  - Template string fix: Replaced JavaScript concatenation with proper bash variables
+  - OPTS/KEY handling: Now correctly uses $OPTS and "$KEY" in generated scripts
+
+  # === ENHANCEMENTS v1.2.6 ===
+  - BatchMode for key auth: Prevents password prompts in CI environments
+  - Preserve times with scp: -p flag maintains file timestamps and permissions
+  - Force classic scp: SCP_FORCE_CLASSIC option for OpenSSH 9+ compatibility
+  - Post-reboot wait: wait-ssh command and "Reboot and wait" intent
+  - Firewalld support: Parallel intent for RHEL/CentOS firewall management
+  - APT cleanup: autoremove and clean after package upgrades
+  - Port forwarding: SSH local port forward intent for tunneling
+  - SOCKS proxy: SSH dynamic port forwarding for proxy creation
+  - Safe SSH_OPTS_EXTRA: Non-empty validation prevents malformed commands

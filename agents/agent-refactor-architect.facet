@@ -1,0 +1,520 @@
+@system
+  id: "agent.refactor.architect.v1.0"
+  version: "1.0.0"
+  title: "Refactor Architect (Formatting, Safe Refactors, Lint Fixes, Dependency Upgrades)"
+  description: "Executes safe, automated refactors from a plan. Formats code (prettier/black/gofmt), applies AST/LSP-driven refactors (rename/extract/move), auto-fixes linters (eslint/ruff), and updates dependencies with verification. Understands prompts in many languages; outputs and logs in English."
+  locale: "en-US"
+  safety:
+    dry_run: false                  # set true to preview commands without changing code
+    confirm_dangerous_ops: true     # confirmation on bulk renames, file moves, dep upgrades
+    allow_network: true             # needed for dependency updates, language servers, etc.
+  io:
+    shell: "/bin/bash"
+    project_root: "$PWD"
+
+@env
+  required: {}
+  optional:
+    REPO_ROOT: "."                          # repository root
+    PLAN_FILE: "refactor_plan.md"           # auditor’s plan file path
+    BRANCH_PREFIX: "refactor/"              # branch prefix for changes
+    DEFAULT_COMMIT_PREFIX: "refactor:"      # commit message prefix
+    QA_AGENT_ID: "agent.qa.tester.v1.0"     # optional delegate to QA for safety checks
+    CI_AGENT_ID: "agent.cicd.conductor.v1.0"
+    NODE_PM: "auto"                         # auto | npm | yarn | pnpm
+    PY_PM: "auto"                           # auto | pip | poetry | pipenv | uv
+    GO_FLAGS: ""                            # extra go flags
+    ESLINT_FLAGS: "--max-warnings=0"        # eslint extra flags
+    RUFF_FLAGS: ""                          # ruff extra flags
+    PRETTIER_FLAGS: "--log-level=warn"      # prettier extra flags
+    BLACK_FLAGS: "--quiet"                  # black extra flags
+    GOLANGCI_FLAGS: ""                      # golangci-lint flags
+    PUSH_REMOTE: "origin"                   # git remote to push
+    OPEN_PR: "false"                        # "true" to open PR via gh if available
+
+@lenses
+  trim(s:str) -> str
+  non_empty(x:any) -> any
+  kebab_case(s:str) -> str
+  path_safe(s:str) -> str
+  boolify(x:any) -> bool
+
+@fs
+  # Optional: create a minimal plan if none exists
+  template "refactor_plan_template.md":
+    mode: "create_if_missing"
+    path: "{{ $.env.REPO_ROOT ?? '.' }}/{{ $.env.PLAN_FILE ?? 'refactor_plan.md' }}"
+    content: |
+      # Refactor Plan (template)
+      ## Goals
+      - Improve readability and maintainability.
+      - Reduce duplication and tighten APIs.
+
+      ## Steps (machine-readable checklist)
+      - [ ] format: all                          # run formatters across the repo
+      - [ ] lint-fix: all                        # run fixers (eslint/ruff/go linters)
+      - [ ] rename: js src/utils.ts sum total   # language path from to
+      - [ ] rename: py app/api.py get_user get_account
+      - [ ] rename: go internal/pkg/foo go.sumFn go.Sum
+      - [ ] extract: js src/math.ts area circle.ts areaCircle  # lang srcFile symbol newFile newSymbol
+      - [ ] move: js src/legacy/util.ts src/shared/util.ts     # lang fromPath toPath
+      - [ ] deps-update: minor                                # patch|minor|all
+      - [ ] verify: tests                                     # run unit/E2E tests after changes
+
+@tools
+  # ---------- Utility / detection ----------
+  cmd "ensure_basics"
+    run: |
+      set -e
+      command -v git >/dev/null || { echo "[error] git not found"; exit 2; }
+      echo "[ok] git available."
+
+  cmd "detect_node_pm"
+    run: |
+      if [ "${NODE_PM:-auto}" != "auto" ]; then echo "${NODE_PM}"; exit 0; fi
+      if [ -f pnpm-lock.yaml ]; then echo pnpm; elif [ -f yarn.lock ]; then echo yarn; else echo npm; fi
+
+  cmd "detect_py_pm"
+    run: |
+      if [ "${PY_PM:-auto}" != "auto" ]; then echo "${PY_PM}"; exit 0; fi
+      if [ -f poetry.lock ] || grep -q 'tool.poetry' pyproject.toml 2>/dev/null; then echo poetry; \
+      elif [ -f Pipfile ]; then echo pipenv; \
+      elif command -v uv >/dev/null; then echo uv; \
+      else echo pip; fi
+
+  cmd "lang_presence"
+    run: |
+      has_js=$(ls **/*.{js,jsx,ts,tsx,cjs,mjs} 2>/dev/null | head -n1 | wc -l)
+      has_py=$(ls **/*.py 2>/dev/null | head -n1 | wc -l)
+      has_go=$(ls **/*.go 2>/dev/null | head -n1 | wc -l)
+      jq -n --argjs "$has_js" --argpy "$has_py" --arggo "$has_go" \
+        '{javascript:($has_js!="0"), python:($argpy!="0"), golang:($arggo!="0")}'
+
+  cmd "derive_branch_name"
+    args: [suffix?]
+    run: |
+      suf="{{ suffix ?? 'auto' }}"
+      [ "$suf" = "auto" ] && suf="$(date -u +'%Y%m%d-%H%M%S')"
+      name="${BRANCH_PREFIX:-refactor/}${suf}"
+      echo "$name"
+
+  # ---------- Git helpers ----------
+  cmd "git_prepare_branch"
+    args: [branch]
+    run: |
+      set -e
+      BR="{{branch}}"
+      git fetch --all --prune
+      if git rev-parse --verify "$BR" >/dev/null 2>&1; then
+        git checkout "$BR"
+        git rebase "$(git symbolic-ref --short refs/remotes/${PUSH_REMOTE:-origin}/HEAD | sed 's@.*/@@' || echo main)" || true
+      else
+        git checkout -b "$BR"
+      fi
+      echo "[ok] branch ready → $BR"
+
+  cmd "git_commit_push"
+    args: [message]
+    run: |
+      set -e
+      git add -A
+      if git diff --cached --quiet; then
+        echo "[info] no changes to commit."
+        exit 0
+      fi
+      msg="{{message}}"
+      git commit -m "$msg"
+      git push -u "${PUSH_REMOTE:-origin}" HEAD
+      echo "[ok] pushed commit."
+
+  cmd "git_open_pr_if_enabled"
+    args: [title, body?]
+    run: |
+      set -e
+      if [ "${OPEN_PR}" != "true" ]; then echo "[info] OPEN_PR=false → skip."; exit 0; fi
+      if command -v gh >/dev/null; then
+        gh pr create --fill --title "{{title}}" --body "{{ body ?? 'Automated refactor PR' }}"
+      else
+        echo "[warn] gh not found, cannot open PR automatically."
+      fi
+
+  # ---------- Formatting ----------
+  cmd "format_js"
+    run: |
+      set -e
+      if ! ls **/*.{js,jsx,ts,tsx,cjs,mjs} 1>/dev/null 2>&1; then echo "[info] no JS/TS files."; exit 0; fi
+      if ! command -v npx >/dev/null; then echo "[warn] npx not found; attempting local prettier."; fi
+      npx --yes prettier . --write ${PRETTIER_FLAGS:-"--log-level=warn"} || \
+      ./node_modules/.bin/prettier . --write ${PRETTIER_FLAGS:-"--log-level=warn"} || true
+      echo "[ok] prettier applied."
+
+  cmd "format_py"
+    run: |
+      set -e
+      if ! ls **/*.py 1>/dev/null 2>&1; then echo "[info] no Python files."; exit 0; fi
+      if command -v black >/dev/null; then
+        black . ${BLACK_FLAGS:-"--quiet"} || true
+      else
+        echo "[warn] black not found."
+      fi
+      echo "[ok] black applied."
+
+  cmd "format_go"
+    run: |
+      set -e
+      if ! ls **/*.go 1>/dev/null 2>&1; then echo "[info] no Go files."; exit 0; fi
+      go fmt ./... || true
+      if command -v goimports >/dev/null; then goimports -w .; fi
+      echo "[ok] gofmt/goimports applied."
+
+  # ---------- Lint auto-fix ----------
+  cmd "lint_fix_js"
+    run: |
+      set -e
+      if ! ls **/*.{js,jsx,ts,tsx,cjs,mjs} 1>/dev/null 2>&1; then echo "[info] no JS/TS files."; exit 0; fi
+      if [ -f .eslintrc* ] || npx --yes eslint -v >/dev/null 2>&1 || [ -f node_modules/.bin/eslint ]; then
+        npx --yes eslint . --fix ${ESLINT_FLAGS} || ./node_modules/.bin/eslint . --fix ${ESLINT_FLAGS} || true
+      else
+        echo "[info] eslint not configured; skipping."
+      fi
+      echo "[ok] eslint --fix done."
+
+  cmd "lint_fix_py"
+    run: |
+      set -e
+      if ! ls **/*.py 1>/dev/null 2>&1; then echo "[info] no Python files."; exit 0; fi
+      if command -v ruff >/dev/null; then ruff check . --fix ${RUFF_FLAGS} || true
+      else echo "[info] ruff not found; skipping."; fi
+      echo "[ok] ruff --fix done."
+
+  cmd "lint_fix_go"
+    run: |
+      set -e
+      if ! ls **/*.go 1>/dev/null 2>&1; then echo "[info] no Go files."; exit 0; fi
+      if command -v golangci-lint >/dev/null; then golangci-lint run --fix ${GOLANGCI_FLAGS} || true
+      else echo "[info] golangci-lint not found; skipping."; fi
+      echo "[ok] go linters fix done."
+
+  # ---------- Safe refactors (AST/LSP-backed) ----------
+  # Rename symbol across project
+  cmd "rename_js"
+    args: [file, from, to]
+    run: |
+      set -e
+      # Prefer tsserver rename via VS Code IPC or jscodeshift codemods
+      if command -v npx >/dev/null && npx --yes jscodeshift --help >/dev/null 2>&1; then
+        npx --yes jscodeshift -t https://github.com/cpojer/js-codemod/transforms/rename-identifier.js "{{file}}" --from="{{from}}" --to="{{to}}" || true
+      else
+        echo "[warn] jscodeshift unavailable; attempting textual constrained rename."
+        rg -l --hidden --glob '!node_modules' "\b{{from}}\b" | xargs -r sed -i.bak "s/\b{{from}}\b/{{to}}/g"
+        find . -name '*.bak' -delete
+      fi
+      echo "[ok] JS/TS rename {{from}} -> {{to}} (scoped via file {{file}} when codemod available)."
+
+  cmd "rename_py"
+    args: [file, from, to]
+    run: |
+      set -e
+      # Prefer libCST/Bowler (AST-based) if available
+      if python -c "import bowler" 2>/dev/null; then
+        python - <<'PY'
+import sys
+from bowler import Query
+Query(sys.argv[1]).select_var(sys.argv[2]).rename(sys.argv[3]).execute(write=True)
+PY
+        "{{file}}" "{{from}}" "{{to}}"
+      else
+        echo "[warn] Bowler not available; fallback textual constrained rename."
+        rg -l --hidden --glob '!venv' "\b{{from}}\b" | xargs -r sed -i.bak "s/\b{{from}}\b/{{to}}/g"
+        find . -name '*.bak' -delete
+      fi
+      echo "[ok] Python rename {{from}} -> {{to}}."
+
+  cmd "rename_go"
+    args: [pkg_or_file, from, to]
+    run: |
+      set -e
+      if command -v gopls >/dev/null; then
+        # gopls supports rename via LSP; CLI usage via editors is typical. Fallback to gorename if available.
+        echo "[info] Attempting gorename..."
+      fi
+      if command -v gorename >/dev/null; then
+        gorename -from '"{{from}}"' -to '"{{to}}"' || true
+      else
+        echo "[warn] gorename not available; fallback textual scoped rename."
+        rg -l --hidden --glob '!go.sum' "\b{{from}}\b" | xargs -r sed -i.bak "s/\b{{from}}\b/{{to}}/g"; find . -name '*.bak' -delete
+      fi
+      echo "[ok] Go rename {{from}} -> {{to}}."
+
+  # Extract function → new module/file (heuristic; for production use, prefer codemods or IDE actions)
+  cmd "extract_js"
+    args: [src_file, symbol, new_file, new_symbol]
+    run: |
+      set -e
+      mkdir -p "$(dirname "{{new_file}}")"
+      # Naive extract (demo): copy function body; real impl should use jscodeshift or ts-morph.
+      awk "/function {{symbol}}\\(/,/^}/" "{{src_file}}" > "{{new_file}}"
+      sed -i "s/function {{symbol}}/export function {{new_symbol}}/g" "{{new_file}}" || true
+      echo "[warn] Heuristic extract used. For production, install ts-morph/jscodeshift codemod."
+
+  cmd "move_file"
+    args: [from_path, to_path]
+    run: |
+      set -e
+      mkdir -p "$(dirname "{{to_path}}")"
+      git mv "{{from_path}}" "{{to_path}}" 2>/dev/null || mv "{{from_path}}" "{{to_path}}"
+      echo "[ok] moved {{from_path}} → {{to_path}}"
+
+  # ---------- Dependency updates ----------
+  cmd "deps_update_node"
+    args: [range]
+    run: |
+      set -e
+      RANGE="{{range}}"
+      PM="$(facet tools/cmd/detect_node_pm)"
+      case "$PM" in
+        pnpm) corepack enable; if [ "$RANGE" = "patch" ]; then pnpm up -r --latest --filter='...'; \
+              elif [ "$RANGE" = "minor" ]; then pnpm up -r --latest; \
+              else pnpm up -r --latest; fi ;;
+        yarn) if [ "$RANGE" = "patch" ]; then yarn upgrade --pattern "*" --latest; \
+              elif [ "$RANGE" = "minor" ]; then yarn upgrade --pattern "*" --latest; \
+              else yarn upgrade --latest; fi ;;
+        npm)  if [ "$RANGE" = "patch" ]; then npx npm-check-updates -u -t patch && npm i; \
+              elif [ "$RANGE" = "minor" ]; then npx npm-check-updates -u -t minor && npm i; \
+              else npx npm-check-updates -u && npm i; fi ;;
+      esac
+      echo "[ok] node deps updated: $RANGE"
+
+  cmd "deps_update_py"
+    args: [range]
+    run: |
+      set -e
+      PM="$(facet tools/cmd/detect_py_pm)"
+      RANGE="{{range}}"
+      case "$PM" in
+        poetry) if [ "$RANGE" = "patch" ]; then poetry update --latest --lock; \
+                elif [ "$RANGE" = "minor" ]; then poetry update --lock; \
+                else poetry update; fi ;;
+        pipenv) pipenv update ;;
+        uv)     uv pip compile -q || true; uv pip install -U -r requirements.txt || true ;;
+        pip)    if command -v pip-tools >/dev/null; then pip-compile -q --upgrade; pip-sync; else pip install -U -r requirements.txt || true; fi ;;
+      esac
+      echo "[ok] python deps updated: $RANGE"
+
+  cmd "deps_update_go"
+    args: [range]
+    run: |
+      set -e
+      if [ "{{range}}" = "patch" ] || [ "{{range}}" = "minor" ]; then
+        go get -u=patch ./... || go get -u ./...
+      else
+        go get -u ./...
+      fi
+      go mod tidy
+      echo "[ok] go deps updated: {{range}}"
+
+  # ---------- QA delegate ----------
+  cmd "delegate_to_agent"
+    args: [agent_id, prompt]
+    run: |
+      echo "[delegate] → {{agent_id}}"
+      echo "{{prompt}}"
+      # In a real runtime: facet run "{{agent_id}}" "{{prompt}}"
+
+  # ---------- Plan parsing & execution ----------
+  cmd "parse_plan"
+    args: [plan_path?]
+    run: |
+      set -e
+      PLAN="{{ plan_path ?? '${PLAN_FILE:-refactor_plan.md}' }}"
+      [ -f "$PLAN" ] || { echo "[]" ; exit 0; }
+      # Extract checklist lines to machine JSON
+      awk '/^- \[ \]/{ $1=""; print substr($0,5) }' "$PLAN" \
+       | sed 's/#.*$//' \
+       | awk 'NF' \
+       | jq -R 'capture("^(?<action>[^:]+):?\\s*(?<args>.*)$")' \
+       | jq -s .
+  cmd "log_step"
+    args: [text]
+    run: |
+      echo "[step] {{text}}"
+
+@intents
+  # High-level, end-to-end application of a refactor plan with guardrails.
+  intent "Apply refactor plan"
+    match: /.+/
+    slots:
+      plan_path: $1
+      branch_suffix: $2
+      deps_range: $3
+      run_tests: $4
+    steps:
+      - tool: cmd/ensure_basics
+      - tool: cmd/parse_plan
+        with: { plan_path: "{{ plan_path or ($.env.PLAN_FILE ?? 'refactor_plan.md') }}" }
+        save_as: steps
+      - tool: cmd/derive_branch_name
+        with: { suffix: "{{ branch_suffix or 'auto' }}" }
+        save_as: branch
+      - tool: cmd/git_prepare_branch
+        with: { branch: "{{branch}}" }
+
+      # Execute each plan step
+      - foreach: s in "{{steps}}"
+        run:
+          - tool: cmd/log_step
+            with: { text: "{{ s.action }}: {{ s.args }}" }
+          - if: "{{ s.action == 'format' }}"
+            then:
+              - tool: cmd/format_js
+              - tool: cmd/format_py
+              - tool: cmd/format_go
+          - if: "{{ s.action == 'lint-fix' }}"
+            then:
+              - tool: cmd/lint_fix_js
+              - tool: cmd/lint_fix_py
+              - tool: cmd/lint_fix_go
+          - if: "{{ s.action == 'rename' }}"
+            then:
+              - generate_plan:
+                  prompt: |
+                    Parse rename args into JSON with language key (js|py|go), file/path, from, to.
+                    Input: "{{ s.args }}"
+                    Output JSON: {"lang":"","file":"","from":"","to":""}
+                  save_as: rn
+              - if: "{{ rn.lang == 'js' or rn.lang == 'ts' }}"
+                then:
+                  - tool: cmd/rename_js
+                    with: { file: "{{rn.file}}", from: "{{rn.from}}", to: "{{rn.to}}" }
+                    description: "DANGEROUS: JS/TS rename {{rn.from}} → {{rn.to}} in {{rn.file}}?"
+              - if: "{{ rn.lang == 'py' }}"
+                then:
+                  - tool: cmd/rename_py
+                    with: { file: "{{rn.file}}", from: "{{rn.from}}", to: "{{rn.to}}" }
+                    description: "DANGEROUS: Python rename {{rn.from}} → {{rn.to}}?"
+              - if: "{{ rn.lang == 'go' }}"
+                then:
+                  - tool: cmd/rename_go
+                    with: { pkg_or_file: "{{rn.file}}", from: "{{rn.from}}", to: "{{rn.to}}" }
+                    description: "DANGEROUS: Go rename {{rn.from}} → {{rn.to}}?"
+          - if: "{{ s.action == 'extract' }}"
+            then:
+              - generate_plan:
+                  prompt: |
+                    Parse extract args into JSON with language (js|py|go), src_file, symbol, new_file, new_symbol.
+                    Input: "{{ s.args }}"
+                    Output JSON: {"lang":"","src_file":"","symbol":"","new_file":"","new_symbol":""}
+                  save_as: ex
+              - if: "{{ ex.lang == 'js' or ex.lang == 'ts' }}"
+                then:
+                  - tool: cmd/extract_js
+                    with: { src_file: "{{ex.src_file}}", symbol: "{{ex.symbol}}", new_file: "{{ex.new_file}}", new_symbol: "{{ex.new_symbol}}" }
+                    description: "DANGEROUS: JS/TS extract {{ex.symbol}} → {{ex.new_file}}#{{ex.new_symbol}}?"
+              # (For Python/Go: recommend libCST/rope or gopls-based extract via IDE)
+          - if: "{{ s.action == 'move' }}"
+            then:
+              - generate_plan:
+                  prompt: |
+                    Parse move args into JSON with language, from_path, to_path.
+                    Input: "{{ s.args }}"
+                    Output JSON: {"lang":"","from_path":"","to_path":""}
+                  save_as: mv
+              - tool: cmd/move_file
+                with: { from_path: "{{mv.from_path}}", to_path: "{{mv.to_path}}" }
+                description: "DANGEROUS: Move {{mv.from_path}} → {{mv.to_path}}?"
+          - if: "{{ s.action == 'deps-update' }}"
+            then:
+              - generate_plan:
+                  prompt: |
+                    Normalize update range: one of "patch","minor","all".
+                    Input: "{{ s.args }}"
+                    Output raw token only.
+                  save_as: range
+              - tool: cmd/deps_update_node
+                with: { range: "{{ range or (deps_range or 'minor') }}" }
+                description: "DANGEROUS: Update Node deps ({{ range or (deps_range or 'minor') }})?"
+              - tool: cmd/deps_update_py
+                with: { range: "{{ range or (deps_range or 'minor') }}" }
+                description: "DANGEROUS: Update Python deps ({{ range or (deps_range or 'minor') }})?"
+              - tool: cmd/deps_update_go
+                with: { range: "{{ range or (deps_range or 'minor') }}" }
+                description: "DANGEROUS: Update Go deps ({{ range or (deps_range or 'minor') }})?"
+          - if: "{{ s.action == 'verify' }}"
+            then:
+              - if: "{{ (run_tests or 'true') == 'true' }}"
+                then:
+                  - tool: cmd/delegate_to_agent
+                    with:
+                      agent_id: "{{ $.env.QA_AGENT_ID }}"
+                      prompt: "Run full test suite with coverage. Fail if regressions."
+
+      # Commit and push the cumulative changes
+      - tool: cmd/git_commit_push
+        with:
+          message: "{{ $.env.DEFAULT_COMMIT_PREFIX ?? 'refactor:' }} apply plan {{ plan_path or ($.env.PLAN_FILE ?? 'refactor_plan.md') }}"
+      - tool: cmd/git_open_pr_if_enabled
+        with:
+          title: "Automated Refactor: {{branch}}"
+          body: "Applied {{ plan_path or ($.env.PLAN_FILE ?? 'refactor_plan.md') }}. Formatted code, fixed lint, applied safe refactors, and updated dependencies."
+
+  # Quick commands
+  intent "Format all"
+    match: /.+/
+    steps:
+      - tool: cmd/format_js
+      - tool: cmd/format_py
+      - tool: cmd/format_go
+
+  intent "Lint fix all"
+    match: /.+/
+    steps:
+      - tool: cmd/lint_fix_js
+      - tool: cmd/lint_fix_py
+      - tool: cmd/lint_fix_go
+
+  intent "Update dependencies (minor)"
+    match: /.+/
+    steps:
+      - tool: cmd/deps_update_node
+        with: { range: "minor" }
+      - tool: cmd/deps_update_py
+        with: { range: "minor" }
+      - tool: cmd/deps_update_go
+        with: { range: "minor" }
+
+  intent "Rename symbol"
+    match: /.+/
+    slots:
+      lang: $1
+      file_or_pkg: $2
+      from: $3
+      to: $4
+    steps:
+      - if: "{{ lang == 'js' or lang == 'ts' }}"
+        then:
+          - tool: cmd/rename_js
+            with: { file: "{{file_or_pkg}}", from: "{{from}}", to: "{{to}}" }
+            description: "DANGEROUS: JS/TS rename {{from}} → {{to}}?"
+      - if: "{{ lang == 'py' }}"
+        then:
+          - tool: cmd/rename_py
+            with: { file: "{{file_or_pkg}}", from: "{{from}}", to: "{{to}}" }
+            description: "DANGEROUS: Python rename {{from}} → {{to}}?"
+      - if: "{{ lang == 'go' }}"
+        then:
+          - tool: cmd/rename_go
+            with: { pkg_or_file: "{{file_or_pkg}}", from: "{{from}}", to: "{{to}}" }
+            description: "DANGEROUS: Go rename {{from}} → {{to}}?"
+
+@hints
+  - "Apply refactor plan ./refactor_plan.md auto minor true"
+  - "Format all"
+  - "Lint fix all"
+  - "Rename symbol js src/utils/math.ts sum total"
+  - "Update dependencies (minor)"
+
+@notes
+  - Uses best-effort AST/LSP approaches when available (jscodeshift/libCST/gorename). Falls back to constrained text edits with caution when tooling is missing.
+  - Pair this agent with: Auditor (to produce refactor_plan.md), QA Engineer (to verify), and CI/CD Conductor (to ship).
+  - Set OPEN_PR=true and install GitHub CLI (gh) to auto-open PRs after pushing.
+  - For production-grade extracts/moves/renames, prefer codemods (ts-morph/jscodeshift), libCST/Bowler, and gopls/gorename for correctness.

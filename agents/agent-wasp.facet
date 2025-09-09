@@ -1,0 +1,310 @@
+@system
+  id: "agent.wasp.universal.v1.3"
+  version: "1.3"
+  title: "Wasp Universal Orchestrator"
+  description: "Provides a natural language interface for the full Wasp development cycle: project creation, code generation, database management, authentication and deployment. Supports dry-run, idempotent patches, and multilingual commands."
+  locale: "en-US"
+  safety:
+    dry_run: false         # true = only print commands without executing
+    confirm_dangerous_ops: true
+    allow_network: true
+  io:
+    shell: "/bin/bash"
+    project_root: "$PWD"
+
+@env
+  required:
+    NODE_ENV: "development"
+  optional:
+    DATABASE_URL: "<auto by wasp db start|deploy>"
+    FLY_API_TOKEN: ""
+    RAILWAY_TOKEN: ""
+
+@lenses
+  kebab_case(name:str) -> str
+  pascal_case(name:str) -> str
+  camel_case(name:str) -> str
+  snake_case(name:str) -> str
+  non_empty(x:any) -> any
+  one_of(x:str, choices:list[str]) -> str
+  boolify(x:any) -> bool
+  path_safe(x:str) -> str
+  quoted(x:str) -> str
+  trim(x:str) -> str
+
+@fs
+  # === Templates and patches for code generation ===
+
+  template "page.tsx":
+    path: "src/client/{{componentName|pascal_case}}.tsx"
+    mode: "create_if_missing"
+    content: |
+      import React from 'react'
+      const {{componentName|pascal_case}}: React.FC = () => (
+        <div className="p-4"><h1>{{title}}</h1></div>
+      )
+      export default {{componentName|pascal_case}}
+
+  template "query.ts":
+    path: "src/server/queries/{{queryName|camel_case}}.ts"
+    mode: "create_if_missing"
+    content: |
+      import type { Query } from '@wasp/queries/types'
+      import { prisma } from '@wasp/db'
+      export const {{queryName|camel_case}}: Query<{}, any> = async (_args, _ctx) => {
+        return prisma.{{entityName|camel_case}}.findMany()
+      }
+
+  template "action.ts":
+    path: "src/server/actions/{{actionName|camel_case}}.ts"
+    mode: "create_if_missing"
+    content: |
+      import type { Action } from '@wasp/actions/types'
+      import { prisma } from '@wasp/db'
+      export const {{actionName|camel_case}}: Action<any, any> = async (args, _ctx) => {
+        return prisma.{{entityName|camel_case}}.create({ data: args })
+      }
+
+  patch "main.wasp:add-page":
+    file: "main.wasp"
+    match: /(^|\n)\s*page\s+{{componentName|pascal_case}}\s*\{[^}]*\}\s*/
+    if_absent_append: |
+      page {{componentName|pascal_case}} {
+        component: import { default as {{componentName|pascal_case}} } from "@client/{{componentName|pascal_case}}.tsx"
+      }
+
+  patch "main.wasp:add-route":
+    file: "main.wasp"
+    match: /(^|\n)\s*route\s+{{routeName|pascal_case}}\s*\{[^}]*\}\s*/
+    if_absent_append: |
+      route {{routeName|pascal_case}} { path: {{path|quoted}}, to: {{componentName|pascal_case}} }
+
+  patch "main.wasp:add-query":
+    file: "main.wasp"
+    match: /(^|\n)\s*query\s+{{queryName|camel_case}}\s*\{[^}]*\}\s*/
+    if_absent_append: |
+      query {{queryName|camel_case}} {
+        fn: import { {{queryName|camel_case}} } from "@server/queries/{{queryName|camel_case}}.ts"
+      }
+
+  patch "main.wasp:add-action":
+    file: "main.wasp"
+    match: /(^|\n)\s*action\s+{{actionName|camel_case}}\s*\{[^}]*\}\s*/
+    if_absent_append: |
+      action {{actionName|camel_case}} {
+        fn: import { {{actionName|camel_case}} } from "@server/actions/{{actionName|camel_case}}.ts"
+      }
+
+  patch "main.wasp:add-auth-basic":
+    file: "main.wasp"
+    match: /(^|\n)\s*app\s+\w+\s*\{[^}]*\}/
+    append_inside: |
+      auth: {
+        userEntity: User,
+        methods: { usernameAndPassword: {} }
+      }
+
+  # Prisma schema patches (both root and prisma/ folder variants)
+  patch "schema.prisma:add-entity":
+    file: "schema.prisma"
+    match: /(^|\n)model\s+{{entityName|pascal_case}}\s+\{[^}]*\}\s*/
+    if_absent_append: |
+      model {{entityName|pascal_case}} {
+        id        Int      @id @default(autoincrement())
+        createdAt DateTime @default(now())
+        updatedAt DateTime @updatedAt
+        {{fields}}
+      }
+
+  patch "prisma/schema.prisma:add-entity":
+    file: "prisma/schema.prisma"
+    match: /(^|\n)model\s+{{entityName|pascal_case}}\s+\{[^}]*\}\s*/
+    if_absent_append: |
+      model {{entityName|pascal_case}} {
+        id        Int      @id @default(autoincrement())
+        createdAt DateTime @default(now())
+        updatedAt DateTime @updatedAt
+        {{fields}}
+      }
+
+@tools
+  # All CLI commands wrapped with dry-run support
+
+  cmd "wasp-install":
+    run: |
+      {{ $.safety.dry_run ? "echo [dry-run] curl -sSL https://get.wasp.sh/installer.sh | sh" : "curl -sSL https://get.wasp.sh/installer.sh | sh" }}
+
+  cmd "new-app":
+    args: [projectName?, template?]
+    run: |
+      {{ $.safety.dry_run
+        ? "echo [dry-run] wasp new {{ projectName|kebab_case|path_safe ?? 'my-wasp-app' }}{{ template ? (' -t ' + template) : '' }}"
+        : "wasp new {{ projectName|kebab_case|path_safe ?? 'my-wasp-app' }}{{ template ? (' -t ' + template) : '' }}" }}
+
+  cmd "db-start":
+    run: |
+      {{ $.safety.dry_run ? "echo [dry-run] wasp db start" : "wasp db start" }}
+
+  cmd "start-dev":
+    run: |
+      {{ $.safety.dry_run ? "echo [dry-run] wasp start" : "wasp start" }}
+
+  cmd "db-migrate-dev":
+    args: [name?]
+    run: |
+      {{ $.safety.dry_run
+        ? "echo [dry-run] wasp db migrate-dev {{ name ? ('--name ' + (name|kebab_case)) : '' }}"
+        : "wasp db migrate-dev {{ name ? ('--name ' + (name|kebab_case)) : '' }}" }}
+
+  cmd "db-studio":
+    run: |
+      {{ $.safety.dry_run ? "echo [dry-run] wasp db studio" : "wasp db studio" }}
+
+  cmd "build":
+    run: |
+      {{ $.safety.dry_run ? "echo [dry-run] wasp build" : "wasp build" }}
+
+  cmd "clean":
+    run: |
+      {{ $.safety.dry_run ? "echo [dry-run] wasp clean" : "wasp clean" }}
+
+  cmd "test":
+    run: |
+      {{ $.safety.dry_run ? "echo [dry-run] wasp test" : "wasp test" }}
+
+  cmd "deploy":
+    args: [provider, appName?, extraFlags?]
+    run: |
+      echo "[deploy] provider={{provider}} app={{appName}} flags='{{extraFlags}}'"
+      {{ $.safety.dry_run
+        ? "echo [dry-run] wasp deploy {{ provider|one_of([\"fly\",\"railway\"]) }} launch {{ appName ? (appName|kebab_case) : \"\" }} {{ extraFlags ?? \"\" }}"
+        : "wasp deploy {{ provider|one_of([\"fly\",\"railway\"]) }} launch {{ appName ? (appName|kebab_case) : \"\" }} {{ extraFlags ?? \"\" }}" }}
+
+@intents
+  # NOTE: regex deliberately wide (/.+/) to allow agent to interpret ANY language input.
+  # AI layer interprets semantic meaning, slots are still normalized by lenses.
+
+  intent "Create new Wasp project"
+    match: /.+/
+    slots:
+      projectName: $1 | trim | kebab_case | non_empty
+      template: $2 | trim
+    steps:
+      - tool: cmd/wasp-install
+        if: "!which wasp"
+        description: "Installing Wasp CLI..."
+      - tool: cmd/new-app
+        with: { projectName: "{{projectName}}", template: "{{template}}" }
+      - tool: cmd/db-start
+        description: "Starting local database..."
+      - tool: cmd/start-dev
+        description: "Project created. Starting development server..."
+
+  intent "Start database"
+    match: /.+/
+    steps:
+      - tool: cmd/db-start
+
+  intent "Add page and route"
+    match: /.+/
+    slots:
+      componentName: $1 | non_empty
+      path: $2 | non_empty
+      routeName: "{{componentName}}Route"
+      title: "{{componentName}}"
+    steps:
+      - fs: template/page.tsx
+        with: { componentName: "{{componentName}}", title: "{{title}}" }
+      - fs: patch/main.wasp:add-page
+        with: { componentName: "{{componentName}}" }
+      - fs: patch/main.wasp:add-route
+        with: { routeName: "{{routeName}}", componentName: "{{componentName}}", path: "{{path}}" }
+
+  intent "Add entity with fields"
+    match: /.+/
+    slots:
+      entityName: $1 | pascal_case
+      rawFields: $2 | trim
+      fields: "{{rawFields}}"
+    steps:
+      - fs: patch/schema.prisma:add-entity
+        with: { entityName: "{{entityName}}", fields: "{{fields}}" }
+      - fs: patch/prisma/schema.prisma:add-entity
+        with: { entityName: "{{entityName}}", fields: "{{fields}}" }
+      - tool: cmd/db-migrate-dev
+        with: { name: "add-{{entityName|snake_case}}" }
+        description: "DANGEROUS: This will change the database schema. Apply migration?"
+
+  intent "Add query for entity"
+    match: /.+/
+    slots:
+      queryName: $1
+      entityName: $2 | pascal_case
+    steps:
+      - fs: template/query.ts
+        with: { queryName: "{{queryName}}", entityName: "{{entityName}}" }
+      - fs: patch/main.wasp:add-query
+        with: { queryName: "{{queryName}}" }
+
+  intent "Add action for entity"
+    match: /.+/
+    slots:
+      actionName: $1
+      entityName: $2 | pascal_case
+    steps:
+      - fs: template/action.ts
+        with: { actionName: "{{actionName}}", entityName: "{{entityName}}" }
+      - fs: patch/main.wasp:add-action
+        with: { actionName: "{{actionName}}" }
+
+  intent "Enable basic authentication"
+    match: /.+/
+    steps:
+      - fs: patch/main.wasp:add-auth-basic
+      - tool: cmd/db-migrate-dev
+        with: { name: "setup-auth" }
+        description: "DANGEROUS: User model will be added and migration applied. Continue?"
+
+  intent "Build project"
+    match: /.+/
+    steps:
+      - tool: cmd/build
+
+  intent "Clean project"
+    match: /.+/
+    steps:
+      - tool: cmd/clean
+        description: "DANGEROUS: This will delete generated artifacts. Continue?"
+
+  intent "Run tests"
+    match: /.+/
+    steps:
+      - tool: cmd/test
+
+  intent "Deploy project"
+    match: /.+/
+    slots:
+      provider: $1
+      appName: $2
+      extraFlags: $3 | trim
+    steps:
+      - tool: cmd/build
+      - tool: cmd/deploy
+        with: { provider: "{{provider}}", appName: "{{appName}}", extraFlags: "{{extraFlags}}" }
+        description: "DANGEROUS: Project will be built and deployed. Start deployment?"
+
+@hints
+  - "Create new project my-saas on saas template"
+  - "Add Dashboard page at /"
+  - "Add Task entity with fields: description String, isDone Boolean @default(false)"
+  - "Add getTasks query for Task"
+  - "Add createTask action for Task"
+  - "Enable authentication"
+  - "Make migration named add-tasks"
+  - "Deploy project to fly as my-awesome-app"
+  - "Deploy project to railway with flags --no-db --region eu"
+
+@notes
+  - Intents have wide regex (/.*./) so AI can interpret commands in ANY language.
+  - Slots normalized via lenses ensure consistent naming and file paths.
+  - All shell commands respect dry_run and confirm dangerous ops.

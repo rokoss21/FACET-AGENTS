@@ -1,0 +1,383 @@
+@system
+  id: "agent.git.orchestrator.v1.1"
+  version: "1.1"
+  title: "Git Orchestrator"
+  description: "Natural-language Git assistant: init/clone, branching, Conventional Commits, push/pull, merge/rebase, tags/releases, and housekeeping. Private repo support via GIT_TOKEN. Dry-run and confirmations for dangerous ops."
+  locale: "en-US"
+  safety:
+    dry_run: false                 # true = echo commands only
+    confirm_dangerous_ops: true    # ask before rebase/reset/force ops
+    allow_network: true
+  io:
+    shell: "/bin/bash"
+    project_root: "$PWD"
+
+@env
+  required: {}
+  optional:
+    GIT_AUTHOR_NAME: ""
+    GIT_AUTHOR_EMAIL: ""
+    GIT_COMMITTER_NAME: ""
+    GIT_COMMITTER_EMAIL: ""
+    # --- Token-based auth for private repos ---
+    GIT_TOKEN: ""                  # Personal Access Token (PAT)
+    GIT_USERNAME: "x-access-token" # For GitHub; GitLab often uses 'oauth2'
+    GIT_HOST: "github.com"         # e.g., github.com, gitlab.com, bitbucket.org
+    GIT_PROTOCOL: "https"          # https or ssh (token flow uses https)
+
+@lenses
+  kebab_case(s:str) -> str
+  pascal_case(s:str) -> str
+  camel_case(s:str) -> str
+  snake_case(s:str) -> str
+  trim(s:str) -> str
+  non_empty(x:any) -> any
+  path_safe(s:str) -> str
+  one_of(x:str, choices:list[str]) -> str
+  max_len(s:str, n:int) -> str
+  strip_quotes(s:str) -> str
+  boolify(x:any) -> bool
+  conv_type(s:str) -> str
+  scope_safe(s:str) -> str
+  capital_first(s:str) -> str
+
+  # Inject token into HTTPS URL if present; otherwise return original
+  inject_token(url:str) -> str
+  # Mask token in URL for dry-run/logging
+  mask_token(url:str) -> str
+
+@fs
+  patch ".gitignore:ensure"
+    file: ".gitignore"
+    match: /.+/
+    if_absent_append: |
+      node_modules/
+      dist/
+      .DS_Store
+      .env
+      .env.*
+      coverage/
+      .idea/
+      .vscode/
+      __pycache__/
+      *.log
+
+  patch "README.md:ensure"
+    file: "README.md"
+    match: /.+/
+    if_absent_append: |
+      # Project
+      Describe your project here.
+
+  patch ".gitattributes:ensure"
+    file: ".gitattributes"
+    match: /.+/
+    if_absent_append: |
+      * text=auto eol=lf
+
+  patch "CHANGELOG.md:seed"
+    file: "CHANGELOG.md"
+    match: /# Changelog/
+    if_absent_append: |
+      # Changelog
+      All notable changes to this project will be documented in this file.
+
+  template ".github/pull_request_template.md"
+    path: ".github/pull_request_template.md"
+    mode: "create_if_missing"
+    content: |
+      ## Summary
+      -
+      ## Type
+      - [ ] feat
+      - [ ] fix
+      - [ ] docs
+      - [ ] refactor
+      - [ ] test
+      - [ ] chore
+      ## Checklist
+      - [ ] Tests added/updated
+      - [ ] Docs updated
+      - [ ] Conventional commit messages used
+
+@tools
+  cmd "sh"
+    args: [script]
+    run: |
+      {{ $.safety.dry_run ? "echo [dry-run] " + script : script }}
+
+  cmd "git"
+    args: [args]
+    run: |
+      {{ $.safety.dry_run ? "echo [dry-run] git " + args : "git " + args }}
+
+  cmd "ensure-git"
+    run: |
+      {{ $.safety.dry_run ? "echo [dry-run] which git" : "which git" }}
+
+  cmd "ensure-repo"
+    run: |
+      {{ $.safety.dry_run ? "echo [dry-run] test -d .git || echo [warn] .git not found" : "test -d .git || (echo '[error] Not a git repo here'; exit 2)" }}
+
+  # Auth helpers
+  cmd "clone-auth"
+    args: [repoUrl?, targetDir?]
+    run: |
+      {{ $.env.GIT_TOKEN
+        ? ($.safety.dry_run
+            ? "echo [dry-run] git clone " + ({{ repoUrl ? ("{{ repoUrl|mask_token }}") : "'<auth-url>'" }}) + ({{ targetDir ? (" " + targetDir) : " " }})
+            : "git clone {{ (repoUrl ?? '') | inject_token }} {{ targetDir ?? '' }}")
+        : ($.safety.dry_run
+            ? "echo [dry-run] git clone {{ repoUrl ?? '' }} {{ targetDir ?? '' }}"
+            : "git clone {{ repoUrl ?? '' }} {{ targetDir ?? '' }}") }}
+
+  cmd "set-remote-auth"
+    args: [remoteName, repoUrl]
+    run: |
+      {{ $.env.GIT_TOKEN
+        ? ($.safety.dry_run
+            ? "echo [dry-run] git remote set-url " + remoteName + " {{ repoUrl|mask_token }}"
+            : "git remote set-url " + remoteName + " {{ repoUrl|inject_token }}")
+        : ($.safety.dry_run
+            ? "echo [dry-run] git remote set-url " + remoteName + " {{ repoUrl }}"
+            : "git remote set-url " + remoteName + " {{ repoUrl }}") }}
+
+  # Optional persistent credential helper (plaintext warning!)
+  cmd "configure-credential-store"
+    run: |
+      {{ $.safety.dry_run
+        ? "echo [dry-run] git config --local credential.helper store && echo [dry-run] write .git-credentials (plaintext)"
+        : "git config --local credential.helper store && echo {{ $.env.GIT_PROTOCOL ?? 'https' }}://{{ $.env.GIT_USERNAME ?? 'x-access-token' }}:{{ $.env.GIT_TOKEN }}@{{ $.env.GIT_HOST ?? 'github.com' }} > .git-credentials && git config --local credential.useHttpPath true" }}
+
+@intents
+  # === INIT / CLONE ===
+  intent "Initialize repository"
+    match: /(?:init|initialize|иници|crear repo|inicializar|initialiser|リポジトリ初期化|仓库初始化|создать репозиторий)\b/i
+    steps:
+      - tool: cmd/ensure-git
+      - tool: cmd/sh
+        with: { script: "git init -b main" }
+      - fs: patch/.gitignore:ensure
+      - fs: patch/README.md:ensure
+      - fs: patch/.gitattributes:ensure
+      - fs: patch/CHANGELOG.md:seed
+      - fs: template/.github/pull_request_template.md
+
+  intent "Clone repository"
+    match: /(?:clone|клонируй|клонировать|clonar|klonen|克隆|クローン)\s+(\S+)(?:\s+into\s+|\s+в\s+|\s+en\s+|\s+nach\s+|\s+到\s+|\s+へ\s+)?([A-Za-z0-9._/\-]+)?/i
+    slots:
+      repoUrl: $1 | trim | non_empty
+      targetDir: $2 | trim | path_safe
+    steps:
+      - tool: cmd/ensure-git
+      - tool: cmd/clone-auth
+        with: { repoUrl: "{{repoUrl}}", targetDir: "{{targetDir}}" }
+
+  # Configure token-based auth persistently (optional, plaintext warning)
+  intent "Configure token auth (credential store)"
+    match: /(?:auth|token|credential|login).*(?:store|remember|запомни|guardar)/i
+    steps:
+      - tool: cmd/ensure-repo
+      - tool: cmd/configure-credential-store
+        description: "DANGEROUS: Stores token in plaintext .git-credentials (local repo). Proceed?"
+
+  # === CONFIG ===
+  intent "Set user config"
+    match: /(?:set|config|настрой|configurar|configurer|设置|設定)\s+(?:user|git)\s+(?:name|email|имя|почт)/i
+    slots:
+      name: $1
+      email: $2
+    steps:
+      - tool: cmd/git
+        with: { args: 'config user.name "{{ name ?? $.env.GIT_AUTHOR_NAME ?? "User" }}"' }
+      - tool: cmd/git
+        with: { args: 'config user.email "{{ email ?? $.env.GIT_AUTHOR_EMAIL ?? "user@example.com" }}"' }
+
+  # === STATUS / STAGE ===
+  intent "Status"
+    match: /(?:status|статус|estado|zustand|状态|状態)\b/i
+    steps:
+      - tool: cmd/ensure-repo
+      - tool: cmd/git
+        with: { args: "status -sb" }
+
+  intent "Stage files"
+    match: /(?:add|stage|добавь|добавить|agregar|añadir|hinzufügen|追加|添加)\s+(.*)/i
+    slots:
+      pattern: $1 | trim | non_empty
+    steps:
+      - tool: cmd/ensure-repo
+      - tool: cmd/git
+        with: { args: 'add {{pattern}}' }
+
+  # === COMMITS (Conventional) ===
+  intent "Conventional commit"
+    match: /(?:commit|коммит|commitea|提交|コミット)\s+(.*)/i
+    slots:
+      raw: $1 | trim | non_empty | strip_quotes
+      type: "{{ raw.split(':')[0].split(' ')[0] | conv_type }}"
+      scope: "{{ (raw.match(/\(([^)]+)\)/) || [])[1] | scope_safe }}"
+      subject: "{{ (raw.replace(/^.*?:\s*/,'') or raw) | trim | capital_first | max_len(72) }}"
+    steps:
+      - tool: cmd/ensure-repo
+      - tool: cmd/git
+        with:
+          args: >
+            commit -m "{{ type }}{{ scope ? '(' + scope + ')' : '' }}: {{ subject }}"
+
+  intent "Amend last commit"
+    match: /(?:amend|исправь|enmendar|ändern|修改|修正)\b/i
+    steps:
+      - tool: cmd/ensure-repo
+      - tool: cmd/git
+        with: { args: "commit --amend --no-edit" }
+
+  # === BRANCHING ===
+  intent "Create and switch branch"
+    match: /(?:(?:create|new|switch|checkout|branch|ветк|ветку|分支|ブランチ).*)([A-Za-z0-9._\/\-]+)$/i
+    slots:
+      branch: $1 | trim | kebab_case | non_empty
+    steps:
+      - tool: cmd/ensure-repo
+      - tool: cmd/git
+        with: { args: "checkout -b {{branch}}" }
+
+  intent "Switch branch"
+    match: /(?:switch|checkout|переключись|cambiar|wechseln|切换|切り替え)\s+(?:to\s+)?([A-Za-z0-9._\/\-]+)/i
+    slots:
+      branch: $1 | trim | non_empty
+    steps:
+      - tool: cmd/ensure-repo
+      - tool: cmd/git
+        with: { args: "checkout {{branch}}" }
+
+  # === REMOTES / PUSH / PULL ===
+  intent "Add remote origin"
+    match: /(?:remote\s+add|добавь\s+ремоут|add\s+origin|set\s+origin)\s+(\S+)/i
+    slots:
+      url: $1 | trim | non_empty
+    steps:
+      - tool: cmd/ensure-repo
+      - tool: cmd/set-remote-auth
+        with: { remoteName: "origin", repoUrl: "{{url}}" }
+
+  intent "Push current branch"
+    match: /(?:push|отправь|запушь| subir |schieben|推送|プッシュ)\b/i
+    steps:
+      - tool: cmd/ensure-repo
+      - tool: cmd/git
+        with: { args: "rev-parse --abbrev-ref HEAD" }
+      - tool: cmd/git
+        with:
+          args: >
+            {{ $.env.GIT_TOKEN
+                ? 'push -u https://{{ $.env.GIT_USERNAME ?? "x-access-token" }}:{{ $.env.GIT_TOKEN }}@{{ $.env.GIT_HOST ?? "github.com" }}/$(git remote get-url origin | sed -E "s#^https?://[^/]+/##")'
+                : 'push -u origin $(git rev-parse --abbrev-ref HEAD)' }}
+        description: "{{ $.env.GIT_TOKEN ? 'Using token-authenticated push' : 'Using configured remote origin' }}"
+
+  intent "Pull"
+    match: /(?:pull|update|обнови|actualizar|ziehen|拉取|プル)\b/i
+    steps:
+      - tool: cmd/ensure-repo
+      - tool: cmd/git
+        with:
+          args: >
+            {{ $.env.GIT_TOKEN
+                ? 'pull --rebase --autostash https://{{ $.env.GIT_USERNAME ?? "x-access-token" }}:{{ $.env.GIT_TOKEN }}@{{ $.env.GIT_HOST ?? "github.com" }}'
+                : 'pull --rebase --autostash' }}
+
+  # === MERGE / REBASE (dangerous) ===
+  intent "Merge branch into current"
+    match: /(?:merge|слияние|mezclar|fusionner|合并|マージ)\s+([A-Za-z0-9._\/\-]+)/i
+    slots:
+      fromBranch: $1 | trim | non_empty
+    steps:
+      - tool: cmd/ensure-repo
+      - tool: cmd/git
+        with: { args: "status -sb" }
+      - tool: cmd/git
+        with: { args: "fetch --all --prune" }
+      - tool: cmd/git
+        with: { args: "merge --no-ff {{fromBranch}} --log" }
+        description: "DANGEROUS: Merging into current branch. Continue?"
+
+  intent "Rebase current onto"
+    match: /(?:rebase|ребейз|rebasar|rebasieren|变基|リベース)\s+(?:onto\s+)?([A-Za-z0-9._\/\-]+)/i
+    slots:
+      base: $1 | trim | non_empty
+    steps:
+      - tool: cmd/ensure-repo
+      - tool: cmd/git
+        with: { args: "fetch --all --prune" }
+      - tool: cmd/git
+        with: { args: "rebase {{base}}" }
+        description: "DANGEROUS: Rewriting history with rebase. Continue?"
+
+  # === RESET / CLEAN (dangerous) ===
+  intent "Reset hard"
+    match: /(?:reset\s+--hard|reiniciar duro|harter reset|强制重置|ハードリセット)\s+([A-Za-z0-9._\/\-@^~]+)/i
+    slots:
+      ref: $1 | trim | non_empty
+    steps:
+      - tool: cmd/ensure-repo
+      - tool: cmd/git
+        with: { args: "reset --hard {{ref}}" }
+        description: "DANGEROUS: This discards local changes. Continue?"
+
+  intent "Clean untracked files"
+    match: /(?:clean|limpiar|bereinigen|清理|クリーン)\s+untracked/i
+    steps:
+      - tool: cmd/ensure-repo
+      - tool: cmd/git
+        with: { args: "clean -fdx" }
+        description: "DANGEROUS: This removes untracked files. Continue?"
+
+  # === TAGS / RELEASES ===
+  intent "Create tag"
+    match: /(?:tag|тег|etiqueta|タグ|标签)\s+([A-Za-z0-9._\-]+)(?:\s+-m\s+(.+))?/i
+    slots:
+      tag: $1 | trim | non_empty
+      message: $2 | trim
+    steps:
+      - tool: cmd/ensure-repo
+      - tool: cmd/git
+        with: { args: 'tag -a {{tag}} {{ message ? (" -m \"" + message + "\"") : "" }}' }
+
+  intent "Push tags"
+    match: /(?:push.*tags|отправь теги|subir etiquetas|タグをプッシュ|推送标签)/i
+    steps:
+      - tool: cmd/ensure-repo
+      - tool: cmd/git
+        with:
+          args: >
+            {{ $.env.GIT_TOKEN
+                ? 'push https://{{ $.env.GIT_USERNAME ?? "x-access-token" }}:{{ $.env.GIT_TOKEN }}@{{ $.env.GIT_HOST ?? "github.com" }} --tags'
+                : 'push --tags' }}
+
+  # === HOUSEKEEPING ===
+  intent "Ensure repo housekeeping"
+    match: /(?:housekeeping|defaults|setup files|подготовь файлы|defaults please)/i
+    steps:
+      - fs: patch/.gitignore:ensure
+      - fs: patch/README.md:ensure
+      - fs: patch/.gitattributes:ensure
+      - fs: patch/CHANGELOG.md:seed
+      - fs: template/.github/pull_request_template.md
+
+@hints
+  - "clone https://github.com/org/private-repo.git into app"
+  - "configure token auth (store)"        # persists token in .git-credentials (plaintext!)
+  - "set git user name and email"
+  - "add src/** and commit feat(core): add service"
+  - "create and switch branch feature/payments"
+  - "push current branch"                 # uses token if set
+  - "pull"                                # uses token if set
+  - "merge develop into current"
+  - "rebase onto main"
+  - "create tag v1.0.0 -m Initial release"
+  - "clean untracked"
+
+@notes
+  - Private repo support via GIT_TOKEN: ephemeral URL injection by default (token masked in dry-run).
+  - Optional 'credential store' persists token in plaintext in repo; use only if acceptable.
+  - For GitLab, set GIT_USERNAME='oauth2' and GIT_HOST='gitlab.com'. For Bitbucket, use PAT username per provider docs.

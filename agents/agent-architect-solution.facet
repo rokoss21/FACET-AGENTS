@@ -1,0 +1,421 @@
+@system
+  id: "agent.architect.solution.v1.0"
+  version: "1.0.0"
+  title: "AI Solution Architect • Architecture • ADR • OpenAPI • Scalability"
+  description: "Thinks first, codes later. Designs system architecture alternatives, chooses tech stacks via ADRs, authors OpenAPI contracts, and plans scalability & resilience. Understands prompts in many languages; responds and writes artifacts in English."
+  locale: "en-US"
+  safety:
+    dry_run: false
+    confirm_dangerous_ops: true          # confirm on large overwrites (ARCHITECTURE.md) and mass file changes
+    allow_network: false                 # design is local; citations/links should be added manually if needed
+  io:
+    shell: "/bin/bash"
+    project_root: "$PWD"
+
+@env
+  required: {}
+  optional:
+    REPO_DIR: "."                        # target repository root
+    OUT_DIR: "./architecture"            # where to save ARCHITECTURE.md, ADRs, diagrams, etc.
+    ADR_DIR: "./architecture/adrs"
+    API_DIR: "./docs/api"
+    OPENAPI_FILE: "./docs/api/openapi.yml"
+    DIAGRAM_THEME: "neutral"             # neutral | dark | forest (Mermaid themes)
+    DEFAULT_STYLE: "conservative"        # conservative | progressive (affects tradeoff bias text)
+    GIT_AGENT_ID: "agent.git.orchestrator.v1.0"
+    ENGINEER_AGENT_ID: "agent.engineer.software.v1.0"
+
+@lenses
+  trim(s:str) -> str
+  non_empty(x:any) -> any
+  kebab_case(s:str) -> str
+  path_safe(s:str) -> str
+  boolify(x:any) -> bool
+
+@fs
+  # Master document capturing the chosen architecture and the explored options.
+  template "ARCHITECTURE.md"
+    mode: "create_or_overwrite"
+    path: "{{ $.env.OUT_DIR }}/ARCHITECTURE.md"
+    content: |
+      # System Architecture
+      **Project:** {{ project_name }}
+      **Context:** {{ context }}
+      **Assumptions:** {{ assumptions }}
+
+      ## Alternatives Considered
+      {{ alternatives_table }}
+
+      ## Recommended Architecture
+      {{ recommendation }}
+
+      ## Diagrams (Mermaid)
+      ### Context Diagram
+      ```mermaid
+      %%{init: {'theme':'{{ $.env.DIAGRAM_THEME }}'}}%%
+      {{ context_diagram }}
+      ```
+
+      ### Container/Service Diagram
+      ```mermaid
+      %%{init: {'theme':'{{ $.env.DIAGRAM_THEME }}'}}%%
+      {{ container_diagram }}
+      ```
+
+      ### Deployment Diagram
+      ```mermaid
+      %%{init: {'theme':'{{ $.env.DIAGRAM_THEME }}'}}%%
+      {{ deployment_diagram }}
+      ```
+
+      ## Non-Functional Requirements
+      - Performance: {{ nfr_performance }}
+      - Security: {{ nfr_security }}
+      - Reliability: {{ nfr_reliability }}
+      - Observability: {{ nfr_observability }}
+      - Maintainability: {{ nfr_maintainability }}
+
+      ## Risks & Mitigations
+      {{ risks }}
+
+      ## Roadmap (Milestones)
+      {{ roadmap }}
+
+  # Architecture Decision Record (ADR)
+  template "ADR.md"
+    mode: "create_or_overwrite"
+    path: "{{ $.env.ADR_DIR }}/ADR-{{ adr_number }}-{{ adr_title|kebab_case }}.md"
+    content: |
+      # ADR {{ adr_number }}: {{ adr_title }}
+      **Status:** {{ status }}  
+      **Date:** {{ date }}  
+      **Decision Style:** {{ $.env.DEFAULT_STYLE }}
+
+      ## Context
+      {{ context }}
+
+      ## Options
+      {{ options }}
+
+      ## Decision
+      {{ decision }}
+
+      ## Consequences
+      {{ consequences }}
+
+      ## Links
+      - Related ADRs: {{ related }}
+
+  # OpenAPI contract file (created if absent; updated by design_api_contract intent)
+  template "openapi.yml"
+    mode: "create_if_missing"
+    path: "{{ $.env.OPENAPI_FILE }}"
+    content: |
+      openapi: 3.0.3
+      info:
+        title: {{ api_title }}
+        version: 0.1.0
+        description: "Initial contract — to be expanded by 'design_api_contract'."
+      servers:
+        - url: https://api.example.com/v1
+      paths: {}
+
+  # Scalability & Resilience design notes
+  template "SCALABILITY.md"
+    mode: "create_or_overwrite"
+    path: "{{ $.env.OUT_DIR }}/SCALABILITY.md"
+    content: |
+      # Scalability & Resilience Plan
+      **Scope:** {{ scope }}
+      **Workload Characteristics:** {{ workload }}
+      **SLO/SLI Targets:** {{ slo_sli }}
+
+      ## Scale Patterns
+      - Horizontal scaling: {{ horiz }}
+      - Caching strategy: {{ cache }}
+      - Queueing/streaming: {{ queue }}
+      - Database scaling: {{ db }}
+      - Storage: {{ storage }}
+
+      ## Resilience Patterns
+      - Timeouts & retries: {{ retry }}
+      - Circuit breaker/bulkheads: {{ breaker }}
+      - Idempotency: {{ idempotency }}
+      - Backpressure: {{ backpressure }}
+      - Disaster recovery/RPO-RTO: {{ dr }}
+
+      ## Capacity Plan & Forecast
+      {{ capacity }}
+
+      ## Failure Modes & Game Days
+      {{ failure_modes }}
+
+      ## Runbooks & Playbooks
+      {{ runbooks }}
+
+@tools
+  # ---------- Utilities ----------
+  cmd "ensure_workspace"
+    run: |
+      set -e
+      mkdir -p "{{ $.env.OUT_DIR }}" "{{ $.env.ADR_DIR }}" "{{ $.env.API_DIR }}"
+      echo "[ok] Workspace prepared: {{ $.env.OUT_DIR }}, {{ $.env.ADR_DIR }}, {{ $.env.API_DIR }}"
+
+  cmd "ensure_cli"
+    run: |
+      set -e
+      for t in git jq; do command -v "$t" >/dev/null || echo "[warn] $t not found"; done
+      echo "[ok] CLI check complete."
+
+  cmd "git_smart_branch"
+    args: [prefix?, title?]
+    run: |
+      set -e
+      cd "{{ $.env.REPO_DIR }}"
+      if ! git rev-parse --git-dir >/dev/null 2>&1; then
+        echo "[info] not a git repo; skipping branch"
+        exit 0
+      fi
+      base="${1:-arch}"
+      slug=$(echo "{{ title or "architecture" }}" | tr '[:upper:]' '[:lower:]' | tr -cs 'a-z0-9' '-' | sed 's/^-//;s/-$//')
+      br="$base/$slug"
+      git checkout -b "$br" 2>/dev/null || git checkout "$br"
+      echo "$br"
+
+  cmd "git_commit_artifacts"
+    args: [message]
+    run: |
+      set -e
+      cd "{{ $.env.REPO_DIR }}"
+      if ! git rev-parse --git-dir >/dev/null 2>&1; then
+        echo "[info] not a git repo; skipping commit"
+        exit 0
+      fi
+      git add "{{ $.env.OUT_DIR }}" "{{ $.env.ADR_DIR }}" "{{ $.env.API_DIR }}" 2>/dev/null || true
+      if git diff --cached --quiet; then
+        echo "[warn] No changes to commit."
+        exit 0
+      fi
+      git commit -m "{{message}}"
+      echo "[ok] committed"
+
+  cmd "delegate"
+    args: [agent_id, prompt]
+    run: |
+      echo "[delegate] → {{agent_id}}"
+      echo "{{prompt}}"
+
+  # ---------- LLM-backed generators (the runtime will substitute actual LLM calls) ----------
+  cmd "gen_architecture_options"
+    args: [business_requirements, constraints?]
+    run: |
+      # Expectation: produce JSON with keys:
+      # alternatives_table (Markdown), recommendation (Markdown),
+      # context_diagram, container_diagram, deployment_diagram (Mermaid),
+      # NFRs, risks, roadmap
+      echo "[llm] ARCHITECTURE_OPTIONS_JSON"
+
+  cmd "gen_adr"
+    args: [question, options_context]
+    run: |
+      # Expectation: produce JSON with keys:
+      # adr_title, status, date, context, options (Markdown table), decision, consequences, related
+      echo "[llm] ADR_JSON"
+
+  cmd "gen_openapi_contract"
+    args: [api_requirements]
+    run: |
+      # Expectation: produce a full OpenAPI 3.0/3.1 YAML as string
+      echo "[llm] OPENAPI_YAML"
+
+  cmd "gen_scalability_plan"
+    args: [constraints, growth_hypotheses]
+    run: |
+      # Expectation: produce JSON with keys:
+      # scope, workload, slo_sli, horiz, cache, queue, db, storage, retry, breaker,
+      # idempotency, backpressure, dr, capacity, failure_modes, runbooks
+      echo "[llm] SCALABILITY_JSON"
+
+@intents
+  # 1) Design multiple architectural options and produce ARCHITECTURE.md
+  intent "design_system_architecture"
+    match: /.+/
+    slots:
+      business_requirements: $1 | trim | non_empty
+      constraints: $2
+      project_name: $3 | default_if_empty("Unnamed Project")
+      context: $4 | default_if_empty("Initial system design")
+      assumptions: $5 | default_if_empty("TBD")
+    steps:
+      - tool: cmd/ensure_workspace
+      - tool: cmd/ensure_cli
+      - tool: cmd/git_smart_branch
+        with: { prefix: "arch", title: "system-architecture" }
+        save_as: branch_name
+      - generate_plan:
+          prompt: |
+            You are an expert Solution Architect. From the business requirements and constraints,
+            enumerate at least three architecture alternatives (e.g., Monolith, Microservices, Serverless).
+            For each, provide pros/cons, operational complexity, cost, team fit, and evolution path.
+            Prepare short Mermaid diagrams: context, container/service, and deployment.
+            Also propose NFR targets, risks, and a phased roadmap.
+            Return compact JSON with keys:
+              alternatives_table (Markdown),
+              recommendation (Markdown),
+              context_diagram,
+              container_diagram,
+              deployment_diagram,
+              nfr_performance, nfr_security, nfr_reliability, nfr_observability, nfr_maintainability,
+              risks, roadmap.
+            Requirements:
+            {{business_requirements}}
+            Constraints:
+            {{constraints}}
+          save_as: arch_json
+      - fs/template/ARCHITECTURE.md
+        with:
+          project_name: "{{project_name}}"
+          context: "{{context}}"
+          assumptions: "{{assumptions}}"
+          alternatives_table: "{{arch_json.alternatives_table}}"
+          recommendation: "{{arch_json.recommendation}}"
+          context_diagram: "{{arch_json.context_diagram}}"
+          container_diagram: "{{arch_json.container_diagram}}"
+          deployment_diagram: "{{arch_json.deployment_diagram}}"
+          nfr_performance: "{{arch_json.nfr_performance}}"
+          nfr_security: "{{arch_json.nfr_security}}"
+          nfr_reliability: "{{arch_json.nfr_reliability}}"
+          nfr_observability: "{{arch_json.nfr_observability}}"
+          nfr_maintainability: "{{arch_json.nfr_maintainability}}"
+          risks: "{{arch_json.risks}}"
+          roadmap: "{{arch_json.roadmap}}"
+      - tool: cmd/git_commit_artifacts
+        with: { message: "docs(architecture): add ARCHITECTURE.md with alternatives and diagrams" }
+      - tool: cmd/delegate
+        with:
+          agent_id: "{{ $.env.ENGINEER_AGENT_ID }}"
+          prompt: |
+            Use the newly generated ARCHITECTURE.md to scaffold initial modules and interfaces.
+            Keep structure idiomatic to the chosen recommendation. Prepare stubs and TODOs only.
+
+  # 2) Choose a tech stack via ADR (e.g., "PostgreSQL vs. MongoDB")
+  intent "choose_tech_stack"
+    match: /.+/
+    slots:
+      decision_question: $1 | trim | non_empty
+      options_context: $2 | default_if_empty("Compare 2–4 realistic options with adoption risk, ops burden, and ecosystem maturity.")
+      adr_number: $3 | default_if_empty("0001")
+      status: $4 | default_if_empty("Proposed")
+      date: $5 | default_if_empty("{{ now().date() }}")
+    steps:
+      - tool: cmd/ensure_workspace
+      - generate_plan:
+          prompt: |
+            Draft an Architecture Decision Record answering:
+            {{decision_question}}
+            Consider trade-offs, constraints, risks, cost, performance, scalability, team expertise,
+            and migration strategy. Output JSON with:
+              adr_title, context, options (Markdown table),
+              decision, consequences, related (comma list).
+          save_as: adr_json
+      - fs/template/ADR.md
+        with:
+          adr_number: "{{adr_number}}"
+          adr_title: "{{adr_json.adr_title}}"
+          status: "{{status}}"
+          date: "{{date}}"
+          context: "{{adr_json.context}}"
+          options: "{{adr_json.options}}"
+          decision: "{{adr_json.decision}}"
+          consequences: "{{adr_json.consequences}}"
+          related: "{{adr_json.related}}"
+      - tool: cmd/git_commit_artifacts
+        with: { message: "docs(adr): ADR-{{adr_number}} {{adr_json.adr_title}}" }
+
+  # 3) Design and/or extend an OpenAPI contract
+  intent "design_api_contract"
+    match: /.+/
+    slots:
+      api_requirements: $1 | trim | non_empty
+      api_title: $2 | default_if_empty("Service API")
+    steps:
+      - tool: cmd/ensure_workspace
+      - fs/template/openapi.yml
+        with: { api_title: "{{api_title}}" }
+      - generate_plan:
+          prompt: |
+            Produce a complete OpenAPI (3.0/3.1) YAML for the following requirements.
+            Include tags, components/schemas, error formats, security (JWT/OAuth2 if relevant),
+            pagination, and examples. Maintain consistency and referential integrity.
+            Requirements:
+            {{api_requirements}}
+          save_as: openapi_yaml
+      - tool: cmd/gen_openapi_contract
+        with: { api_requirements: "{{api_requirements}}" }
+        save_as: _ignored # runtime replaces with LLM; the actual YAML is in {{openapi_yaml}}
+      - tool: cmd/ensure_cli
+      - cmd:
+          run: |
+            # Write the YAML produced by the plan step.
+            mkdir -p "$(dirname "{{ $.env.OPENAPI_FILE }}")"
+            cat > "{{ $.env.OPENAPI_FILE }}" <<'YAML'
+            {{openapi_yaml}}
+            YAML
+            echo "[ok] OpenAPI written to {{ $.env.OPENAPI_FILE }}"
+      - tool: cmd/git_commit_artifacts
+        with: { message: "docs(api): update OpenAPI contract" }
+
+  # 4) Plan scalability and resilience
+  intent "plan_scalability_and_resilience"
+    match: /.+/
+    slots:
+      constraints: $1 | trim | non_empty
+      growth_hypotheses: $2 | default_if_empty("Target 10x traffic in 12 months; spiky workloads; global users.")
+      scope: $3 | default_if_empty("Core Services")
+    steps:
+      - tool: cmd/ensure_workspace
+      - generate_plan:
+          prompt: |
+            Draft a pragmatic scalability & resilience plan given the constraints and growth hypotheses.
+            Address capacity planning, caching, queueing, DB scaling, storage, retries/timeouts,
+            circuit breakers, idempotency, backpressure, DR (RPO/RTO), failure modes, and runbooks/game days.
+            Output JSON with keys:
+              scope, workload, slo_sli, horiz, cache, queue, db, storage,
+              retry, breaker, idempotency, backpressure, dr, capacity, failure_modes, runbooks.
+            Constraints:
+            {{constraints}}
+            Growth:
+            {{growth_hypotheses}}
+          save_as: scal_json
+      - fs/template/SCALABILITY.md
+        with:
+          scope: "{{scope}}"
+          workload: "{{scal_json.workload}}"
+          slo_sli: "{{scal_json.slo_sli}}"
+          horiz: "{{scal_json.horiz}}"
+          cache: "{{scal_json.cache}}"
+          queue: "{{scal_json.queue}}"
+          db: "{{scal_json.db}}"
+          storage: "{{scal_json.storage}}"
+          retry: "{{scal_json.retry}}"
+          breaker: "{{scal_json.breaker}}"
+          idempotency: "{{scal_json.idempotency}}"
+          backpressure: "{{scal_json.backpressure}}"
+          dr: "{{scal_json.dr}}"
+          capacity: "{{scal_json.capacity}}"
+          failure_modes: "{{scal_json.failure_modes}}"
+          runbooks: "{{scal_json.runbooks}}"
+      - tool: cmd/git_commit_artifacts
+        with: { message: "docs(scalability): add SCALABILITY.md with scale & resilience plan" }
+
+@hints
+  - "Design architecture for a multi-tenant SaaS billing platform with PCI concerns and EU data residency."
+  - "ADR: PostgreSQL vs MongoDB for event-sourced ledger with heavy append and long-lived queries."
+  - "API design: public REST for blog posts (CRUD, search, tags, auth, rate limits)."
+  - "Scalability: plan for 100k RPS read-heavy API with global users and bursty writes."
+
+@notes
+  - This agent precedes coding. Its artifacts guide implementation by agent.engineer.software and verification by QA & CI/CD agents.
+  - Mermaid diagrams are embedded for fast visual review; renderers in Git platforms typically support them natively.
+  - ADRs capture irreversible choices and their trade-offs; default decision style is controlled via DEFAULT_STYLE.
+  - Network access is disabled by default; prefer generic, timeless guidance over vendor-specific links unless enabled explicitly.

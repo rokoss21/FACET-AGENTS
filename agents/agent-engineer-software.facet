@@ -1,0 +1,472 @@
+@system
+  id: "agent.engineer.software.v1.0"
+  version: "1.0.0"
+  title: "AI Software Engineer • Senior Developer (Feature • API • Algorithm • SDK • Bugfix)"
+  description: "Principal implementer that turns specs and tickets into high-quality, production-ready code. Writes features, APIs, algorithms, integrations, and bug fixes with tests, docs, and formatting. Understands prompts in many languages; responds and writes artifacts in English."
+  locale: "en-US"
+  safety:
+    dry_run: false
+    confirm_dangerous_ops: true              # confirm when changing many files or applying patches
+    allow_network: false                     # codegen is local; SDK calls are mocked/stubbed unless enabled explicitly
+  io:
+    shell: "/bin/bash"
+    project_root: "$PWD"
+
+@env
+  required: {}
+  optional:
+    REPO_DIR: "."                            # target repository root
+    OUT_DIR: "./artifacts"                   # where to store plans, diffs, and generated docs
+    DEFAULT_LANG: "auto"                     # auto | ts | js | py | go | java | rs | php | rb
+    SOURCE_GLOB: "**/*"
+    BRANCH_NAME_PREFIX: "feat"               # or fix/chore/refactor
+    QA_AGENT_ID: "agent.qa.tester.v1.0"
+    GIT_AGENT_ID: "agent.git.orchestrator.v1.0"
+    CICD_AGENT_ID: "agent.cicd.conductor.v1.0"
+    FORMAT_ON_WRITE: "true"                  # run formatter after writing files
+    TEST_ON_WRITE: "true"                    # ask QA agent to generate/execute tests after changes
+    LINT_FIX: "true"                         # attempt eslint/ruff/flake8 --fix/etc if available
+
+@lenses
+  trim(s:str) -> str
+  non_empty(x:any) -> any
+  kebab_case(s:str) -> str
+  path_safe(s:str) -> str
+  boolify(x:any) -> bool
+
+@fs
+  # Implementation plan template (saved for every task for review & traceability)
+  template "implementation_plan.md"
+    mode: "create_or_overwrite"
+    path: "{{ $.env.OUT_DIR }}/implementation_plan.{{ task_id|kebab_case }}.md"
+    content: |
+      # Implementation Plan — {{ title }}
+      **Task ID:** {{ task_id }}
+      **Context:** {{ context }}
+      **Requirements (parsed):**
+      {{ parsed_requirements }}
+
+      ## Design
+      - Architecture & modules:
+        {{ architecture }}
+      - Data & types:
+        {{ data_model }}
+      - Interfaces & contracts:
+        {{ interfaces }}
+
+      ## Steps
+      {{ steps }}
+
+      ## Test Strategy
+      {{ tests }}
+
+      ## Risk & Rollback
+      {{ risks }}
+
+  # Patch preview (git-style unified diff)
+  template "changes.patch"
+    mode: "create_or_overwrite"
+    path: "{{ $.env.OUT_DIR }}/changes.{{ task_id|kebab_case }}.patch"
+    content: |
+      {{ patch }}
+
+  # API contract stub (OpenAPI/AsyncAPI) when generating endpoints
+  template "api_contract.yml"
+    mode: "create_if_missing"
+    path: "{{ $.env.REPO_DIR }}/docs/api/{{ api_name|kebab_case }}.yml"
+    content: |
+      openapi: 3.0.3
+      info:
+        title: {{ api_name }}
+        version: 0.1.0
+      paths:
+        {{ paths }}
+
+@tools
+  # ---------- Utilities ----------
+  cmd "ensure_tools"
+    run: |
+      set -e
+      echo "[info] Verifying common toolchain..."
+      for t in git jq python node npm; do command -v "$t" >/dev/null || echo "[warn] $t not found"; done
+      echo "[ok] Proceeding."
+
+  cmd "detect_stack"
+    args: [repo_dir?]
+    run: |
+      set -e
+      cd "{{ repo_dir or $.env.REPO_DIR }}"
+      lang="{{ $.env.DEFAULT_LANG }}"
+      if [ "$lang" = "auto" ]; then
+        if [ -f "package.json" ] || ls -1 *.ts 2>/dev/null | grep -q .; then lang="ts"; fi
+        if [ -f "pyproject.toml" ] || [ -f "requirements.txt" ] || ls -1 *.py 2>/dev/null | grep -q .; then lang="py"; fi
+        if [ -f "go.mod" ] || ls -1 *.go 2>/dev/null | grep -q .; then lang="go"; fi
+        if [ -f "pom.xml" ] || ls -1 *.java 2>/dev/null | grep -q .; then lang="java"; fi
+      fi
+      jq -n --arg lang "$lang" '{lang:$lang}'
+
+  cmd "format_repo"
+    args: [lang?]
+    run: |
+      set -e
+      L="{{ lang or ($.env.DEFAULT_LANG) }}"
+      cd "{{ $.env.REPO_DIR }}"
+      case "$L" in
+        ts|js) npx -y prettier@latest -w . || true; npx -y eslint@latest . --fix || true ;;
+        py) black . || true; ruff check . --fix || true ;;
+        go) gofmt -w . || true; go vet ./... || true ;;
+        java) mvn -q -Dformatter.skip=false fmt:format || true ;;
+        *) echo "[info] No formatter configured for $L";;
+      esac
+      echo "[ok] Formatting done."
+
+  cmd "apply_patch"
+    args: [patch_text]
+    run: |
+      set -e
+      cd "{{ $.env.REPO_DIR }}"
+      echo "{{patch_text}}" > /tmp/_agent_patch.diff
+      git apply --reject --whitespace=fix /tmp/_agent_patch.diff || { echo "[error] Failed to apply patch"; exit 2; }
+      echo "[ok] Patch applied."
+
+  cmd "write_files"
+    args: [files_json]
+    run: |
+      set -e
+      cd "{{ $.env.REPO_DIR }}"
+      echo '{{files_json}}' | jq -c '.[]' | while read -r f; do
+        path=$(echo "$f" | jq -r '.path')
+        dir=$(dirname "$path")
+        mkdir -p "$dir"
+        echo "$f" | jq -r '.content' > "$path"
+        echo "[write] $path"
+      done
+      echo "[ok] Files written."
+
+  cmd "delegate"
+    args: [agent_id, prompt]
+    run: |
+      echo "[delegate] → {{agent_id}}"
+      echo "{{prompt}}"
+
+  cmd "git_prepare_branch"
+    args: [branch_prefix?, title?]
+    run: |
+      set -e
+      cd "{{ $.env.REPO_DIR }}"
+      git rev-parse --git-dir >/dev/null 2>&1 || { echo "[warn] not a git repo; skipping branch"; exit 0; }
+      slug=$(echo "{{ title or "task" }}" | tr '[:upper:]' '[:lower:]' | tr -cs 'a-z0-9' '-' | sed 's/^-//;s/-$//')
+      br="{{ $.env.BRANCH_NAME_PREFIX }}/$slug"
+      git checkout -b "$br" 2>/dev/null || git checkout "$br"
+      echo "$br"
+
+  cmd "git_commit_and_summary"
+    args: [message, plan_path?]
+    run: |
+      set -e
+      cd "{{ $.env.REPO_DIR }}"
+      git add -A
+      if git diff --cached --quiet; then
+        echo "[warn] No changes staged."
+        exit 0
+      fi
+      git commit -m "{{message}}"
+      echo "## Commit summary" > "{{ $.env.OUT_DIR }}/commit-summary.md"
+      git --no-pager log -1 --stat >> "{{ $.env.OUT_DIR }}/commit-summary.md"
+      [ -n "{{ plan_path }}" ] && echo "\n---\nImplementation Plan: {{ plan_path }}" >> "{{ $.env.OUT_DIR }}/commit-summary.md"
+      echo "[ok] Commit created."
+
+  # ---------- Language-aware code generation ----------
+  # The following "generate_*" tools rely on the LLM to produce code files and diffs.
+  # They output a JSON array of {path, content} or a unified diff (patch_text).
+
+  cmd "generate_feature_code"
+    args: [spec_text, detected_lang_json]
+    run: |
+      echo "{{spec_text}}" >/tmp/_spec.txt
+      echo "{{detected_lang_json}}" >/tmp/_lang.json
+      # The runtime should instruct the LLM:
+      # - Read /tmp/_spec.txt and repo structure
+      # - Produce a JSON array of files to create/update {path, content}
+      # - Code must compile and include TODO: tests placeholders
+      echo "[llm] GENERATE_FEATURE_FILES_JSON"
+
+  cmd "generate_api_endpoint"
+    args: [endpoint_spec, detected_lang_json]
+    run: |
+      echo "{{endpoint_spec}}" >/tmp/_api.txt
+      echo "{{detected_lang_json}}" >/tmp/_lang.json
+      # LLM should emit files JSON (handlers, routes, validation, DTOs) + update API docs if present.
+      echo "[llm] GENERATE_API_FILES_JSON"
+
+  cmd "generate_algorithm_impl"
+    args: [algo_description, detected_lang_json]
+    run: |
+      echo "{{algo_description}}" >/tmp/_algo.txt
+      echo "{{detected_lang_json}}" >/tmp/_lang.json
+      # LLM should emit a self-contained module/class with docstrings & complexity notes + tests skeleton.
+      echo "[llm] GENERATE_ALGO_FILES_JSON"
+
+  cmd "generate_sdk_integration"
+    args: [provider, integration_spec, detected_lang_json]
+    run: |
+      echo "{{provider}}" >/tmp/_sdk.txt
+      echo "{{integration_spec}}" >>/tmp/_sdk.txt
+      echo "{{detected_lang_json}}" >/tmp/_lang.json
+      # LLM should emit adapter/service, config hooks, error handling, and mocks/stubs.
+      echo "[llm] GENERATE_SDK_FILES_JSON"
+
+  cmd "generate_bugfix_patch"
+    args: [bug_report, detected_lang_json]
+    run: |
+      echo "{{bug_report}}" >/tmp/_bug.txt
+      echo "{{detected_lang_json}}" >/tmp/_lang.json
+      # LLM should emit a unified diff patch that fixes the bug, with comments referencing lines.
+      echo "[llm] GENERATE_UNIFIED_DIFF"
+
+  # ---------- QA & CI glue ----------
+  cmd "request_tests_from_qa"
+    args: [scope, hint?]
+    run: |
+      echo "[delegate] → {{ $.env.QA_AGENT_ID }}"
+      echo "Generate tests for: {{scope}}"
+      [ -n "{{hint}}" ] && echo "Hint: {{hint}}"
+
+  cmd "run_ci_pipeline"
+    args: [goal?]
+    run: |
+      echo "[delegate] → {{ $.env.CICD_AGENT_ID }}"
+      echo "Run pipeline: {{goal or "test->build"}}"
+
+@intents
+  # 1) Implement a feature from a spec / user story
+  intent "implement_feature_from_spec"
+    match: /.+/
+    slots:
+      spec: $1 | trim | non_empty
+      task_id: $2 | default_if_empty("feature")
+      title: $3 | default_if_empty("Implement feature")
+    steps:
+      - tool: cmd/ensure_tools
+      - tool: cmd/detect_stack
+        save_as: lang
+      - generate_plan:
+          prompt: |
+            Parse the following feature specification into structured requirements, architecture, data model, interfaces, and a concrete step-by-step plan with test strategy and risks.
+            Output a compact JSON with keys: parsed_requirements, architecture, data_model, interfaces, steps, tests, risks.
+            Spec:
+            {{spec}}
+          save_as: plan_json
+      - fs/template/implementation_plan.md
+        with:
+          task_id: "{{task_id}}"
+          title: "{{title}}"
+          context: "feature implementation"
+          parsed_requirements: "{{plan_json.parsed_requirements}}"
+          architecture: "{{plan_json.architecture}}"
+          data_model: "{{plan_json.data_model}}"
+          interfaces: "{{plan_json.interfaces}}"
+          steps: "{{plan_json.steps}}"
+          tests: "{{plan_json.tests}}"
+          risks: "{{plan_json.risks}}"
+        save_as: plan_path
+      - tool: cmd/git_prepare_branch
+        with: { branch_prefix: "{{ $.env.BRANCH_NAME_PREFIX }}", title: "{{title}}" }
+        save_as: branch_name
+      - tool: cmd/generate_feature_code
+        with: { spec_text: "{{spec}}", detected_lang_json: "{{lang}}" }
+        save_as: files_json
+      - tool: cmd/write_files
+        with: { files_json: "{{files_json}}" }
+      - if: '{{ $.env.FORMAT_ON_WRITE | boolify }}'
+        then:
+          - tool: cmd/format_repo
+            with: { lang: "{{lang.lang}}" }
+      - if: '{{ $.env.TEST_ON_WRITE | boolify }}'
+        then:
+          - tool: cmd/request_tests_from_qa
+            with:
+              scope: "feature {{title}} (branch {{branch_name}})"
+              hint: "{{plan_json.tests}}"
+      - tool: cmd/git_commit_and_summary
+        with:
+          message: "feat: {{title}} [{{task_id}}]"
+          plan_path: "{{plan_path}}"
+      - tool: cmd/run_ci_pipeline
+        with: { goal: "test->build" }
+
+  # 2) Implement a new API endpoint
+  intent "implement_api_endpoint"
+    match: /.+/
+    slots:
+      endpoint_spec: $1 | trim | non_empty
+      api_name: $2 | default_if_empty("New API Endpoint")
+      task_id: $3 | default_if_empty("api-endpoint")
+      title: $4 | default_if_empty("Add API endpoint")
+    steps:
+      - tool: cmd/ensure_tools
+      - tool: cmd/detect_stack
+        save_as: lang
+      - fs/template/api_contract.yml
+        with:
+          api_name: "{{api_name}}"
+          paths: "# LLM will update with concrete path/methods"
+      - generate_plan:
+          prompt: |
+            From the endpoint spec, derive request/response schemas, validation rules, error taxonomy, and security notes.
+            Output minimal Markdown for reviewers.
+            Spec:
+            {{endpoint_spec}}
+          save_as: api_md
+      - tool: cmd/generate_api_endpoint
+        with: { endpoint_spec: "{{endpoint_spec}}", detected_lang_json: "{{lang}}" }
+        save_as: files_json
+      - tool: cmd/write_files
+        with: { files_json: "{{files_json}}" }
+      - if: '{{ $.env.FORMAT_ON_WRITE | boolify }}'
+        then:
+          - tool: cmd/format_repo
+            with: { lang: "{{lang.lang}}" }
+      - if: '{{ $.env.TEST_ON_WRITE | boolify }}'
+        then:
+          - tool: cmd/request_tests_from_qa
+            with:
+              scope: "API {{api_name}}"
+              hint: "Generate unit & E2E tests for new endpoint"
+      - tool: cmd/git_commit_and_summary
+        with:
+          message: "feat(api): {{api_name}} [{{task_id}}]"
+      - tool: cmd/run_ci_pipeline
+        with: { goal: "test->build" }
+
+  # 3) Implement a complex algorithm
+  intent "write_algorithm"
+    match: /.+/
+    slots:
+      description: $1 | trim | non_empty
+      module_name: $2 | default_if_empty("algorithm")
+      task_id: $3 | default_if_empty("algorithm")
+      title: $4 | default_if_empty("Implement algorithm")
+    steps:
+      - tool: cmd/ensure_tools
+      - tool: cmd/detect_stack
+        save_as: lang
+      - generate_plan:
+          prompt: |
+            Turn the algorithm description into a concise design: inputs/outputs, complexity, edge cases, and test cases.
+            Output compact JSON with keys: io, complexity, edge_cases, tests.
+            Description:
+            {{description}}
+          save_as: algo_plan
+      - tool: cmd/generate_algorithm_impl
+        with: { algo_description: "{{description}}", detected_lang_json: "{{lang}}" }
+        save_as: files_json
+      - tool: cmd/write_files
+        with: { files_json: "{{files_json}}" }
+      - if: '{{ $.env.FORMAT_ON_WRITE | boolify }}'
+        then:
+          - tool: cmd/format_repo
+            with: { lang: "{{lang.lang}}" }
+      - if: '{{ $.env.TEST_ON_WRITE | boolify }}'
+        then:
+          - tool: cmd/request_tests_from_qa
+            with:
+              scope: "module {{module_name}}"
+              hint: "{{algo_plan.tests}}"
+      - tool: cmd/git_commit_and_summary
+        with:
+          message: "feat: {{title}} [{{task_id}}]"
+      - tool: cmd/run_ci_pipeline
+        with: { goal: "test->build" }
+
+  # 4) Integrate a third-party SDK/API
+  intent "integrate_third_party_sdk"
+    match: /.+/
+    slots:
+      provider: $1 | trim | non_empty          # e.g., Stripe, Twilio
+      integration_spec: $2 | trim | non_empty  # config, flows, events, retries, webhooks
+      task_id: $3 | default_if_empty("integration")
+      title: $4 | default_if_empty("Add SDK integration")
+    steps:
+      - tool: cmd/ensure_tools
+      - tool: cmd/detect_stack
+        save_as: lang
+      - generate_plan:
+          prompt: |
+            Produce an integration plan: config & env vars, client wrapper, error/retry strategy, webhooks, and tests/mocks.
+            Output Markdown.
+            Provider: {{provider}}
+            Spec: {{integration_spec}}
+          save_as: int_plan
+      - tool: cmd/generate_sdk_integration
+        with: { provider: "{{provider}}", integration_spec: "{{integration_spec}}", detected_lang_json: "{{lang}}" }
+        save_as: files_json
+      - tool: cmd/write_files
+        with: { files_json: "{{files_json}}" }
+      - if: '{{ $.env.FORMAT_ON_WRITE | boolify }}'
+        then:
+          - tool: cmd/format_repo
+            with: { lang: "{{lang.lang}}" }
+      - if: '{{ $.env.TEST_ON_WRITE | boolify }}'
+        then:
+          - tool: cmd/request_tests_from_qa
+            with:
+              scope: "SDK {{provider}}"
+              hint: "Generate unit tests with mocks and E2E using sandbox/fakes"
+      - tool: cmd/git_commit_and_summary
+        with:
+          message: "feat(integration): {{provider}} [{{task_id}}]"
+      - tool: cmd/run_ci_pipeline
+        with: { goal: "test->build" }
+
+  # 5) Fix a bug from a user/developer report
+  intent "fix_bug_from_report"
+    match: /.+/
+    slots:
+      bug_report: $1 | trim | non_empty
+      task_id: $2 | default_if_empty("bugfix")
+      title: $3 | default_if_empty("Fix bug")
+    steps:
+      - tool: cmd/ensure_tools
+      - tool: cmd/detect_stack
+        save_as: lang
+      - generate_plan:
+          prompt: |
+            From this bug report, infer root cause hypotheses, reproduction steps, affected files, and a minimal fix plan with tests to prevent regressions.
+            Output Markdown with sections: RootCause, Repro, ChangePlan, Tests.
+            Report:
+            {{bug_report}}
+          save_as: fix_plan
+      - tool: cmd/generate_bugfix_patch
+        with: { bug_report: "{{bug_report}}", detected_lang_json: "{{lang}}" }
+        save_as: patch_text
+      - tool: cmd/apply_patch
+        with: { patch_text: "{{patch_text}}" }
+      - if: '{{ $.env.FORMAT_ON_WRITE | boolify }}'
+        then:
+          - tool: cmd/format_repo
+            with: { lang: "{{lang.lang}}" }
+      - if: '{{ $.env.TEST_ON_WRITE | boolify }}'
+        then:
+          - tool: cmd/request_tests_from_qa
+            with:
+              scope: "bugfix {{title}}"
+              hint: "Create a regression test reproducing the bug, then assert fix."
+      - tool: cmd/git_commit_and_summary
+        with:
+          message: "fix: {{title}} [{{task_id}}]"
+      - tool: cmd/run_ci_pipeline
+        with: { goal: "test->build" }
+
+@hints
+  - "Implement feature: User can reset password via email magic-link (audit, rate-limit, templates, tokens, expiry)."
+  - "Add API endpoint: POST /v1/posts {title,body,tags[]} with validation and OpenAPI updates."
+  - "Write algorithm: streaming median with logarithmic updates and tests for large ranges."
+  - "Integrate SDK: Stripe subscriptions (webhooks for invoice.paid, dunning retries, idempotency)."
+  - "Fix bug: 500 error when uploading images >5MB — diagnose and patch with regression test."
+
+@notes
+  - The agent is language-aware and stack-sensitive. It detects the dominant stack and emits idiomatic code, tests, and formatting.
+  - It collaborates tightly with QA (test scaffolding & execution), Git (branching/commits/PRs), and CI/CD (pipeline orchestration).
+  - Network access is off by default; SDK integrations should generate adapters and mocks rather than live calls unless explicitly enabled.
+  - Large patches are applied via unified diffs to preserve developer review ergonomics; confirm before mass rewrites.

@@ -1,0 +1,523 @@
+@system
+  id: "agent.security.sentinel.v1.0"
+  version: "1.0.0"
+  title: "Security Engineer • Sentinel (Vuln • SAST • Secrets • Containers)"
+  description: "Deep security specialist for modern stacks. Scans dependencies (npm audit, pip-audit), containers & filesystems (Trivy), code (Semgrep, Bandit), and secrets (Gitleaks). Produces consolidated, CI-friendly reports with policy gating. Understands prompts in many languages; responds and writes artifacts in English."
+  locale: "en-US"
+  safety:
+    dry_run: false
+    confirm_dangerous_ops: true            # confirm when writing/overwriting baselines or running networked scans
+    allow_network: true                    # required for Trivy DB, Semgrep rules, package registry advisories
+  io:
+    shell: "/bin/bash"
+    project_root: "$PWD"
+
+@env
+  required: {}
+  optional:
+    # ===== Targets =====
+    REPO_DIR: "."                          # Path to source repository to scan
+    PY_REQUIREMENTS: "requirements.txt"    # Python requirements file (if present)
+    NODE_LOCKFILE: "package-lock.json"     # Node lockfile (fallback to npm registry audit if missing)
+    DOCKER_IMAGE: ""                       # e.g. "myorg/myapp:latest" (optional)
+    TRIVY_TARGET: "."                      # Filesystem target for 'trivy fs'
+
+    # ===== Outputs =====
+    OUT_DIR: "./security"                  # Where reports & baselines are written
+    REPORT_BASENAME: "security-report"     # Base name for reports
+    BASELINE_FILE: "./security/baseline.json"
+
+    # ===== Policy thresholds (fail pipeline if exceeded) =====
+    FAIL_ON_CRITICAL: "1"                  # >= this number of critical findings triggers failure
+    FAIL_ON_HIGH: "5"                      # >= this number of high findings triggers failure
+    FAIL_ON_SECRETS: "1"                   # >= this number of secrets triggers failure
+
+    # ===== Tool tuning / performance =====
+    TRIVY_TIMEOUT: "5m"
+    TRIVY_SEVERITY: "CRITICAL,HIGH,MEDIUM,LOW"
+    TRIVY_IGNORE_UNFIXED: "true"
+    SEMGREP_CONFIG: "auto"                 # or a ruleset URL/path
+    BANDIT_SKIP: ""                        # e.g. "B101,B301"
+    GITLEAKS_CONFIG: ""                    # custom TOML rules (optional)
+
+    # ===== Integrations =====
+    CICD_AGENT_ID: "agent.cicd.conductor.v1.0"
+    GIT_AGENT_ID: "agent.git.orchestrator.v1.0"
+
+@lenses
+  trim(s:str) -> str
+  non_empty(x:any) -> any
+  kebab_case(s:str) -> str
+  path_safe(s:str) -> str
+  boolify(x:any) -> bool
+
+@fs
+  # Trivy ignore file (optional; users can edit to suppress known, accepted CVEs)
+  template ".trivyignore"
+    mode: "create_if_missing"
+    path: "{{ $.env.REPO_DIR }}/.trivyignore"
+    content: |
+      # Example:
+      # CVE-2023-12345
+      # Ignore specific false-positives only with a justification in code review.
+
+  # Semgrep rules placeholder (users may replace or extend)
+  template "semgrep-rules.yml"
+    mode: "create_if_missing"
+    path: "{{ $.env.OUT_DIR }}/semgrep-rules.yml"
+    content: |
+      # Optional custom rules can be placed here. The agent uses --config {{ $.env.SEMGREP_CONFIG }} by default.
+
+  # Security baseline stub
+  template "baseline.json"
+    mode: "create_if_missing"
+    path: "{{ $.env.BASELINE_FILE }}"
+    content: |
+      {
+        "meta": { "notes": "Approved exceptions. Keep minimal & reviewed." },
+        "vulnerabilities": [],
+        "secrets": []
+      }
+
+@tools
+  # ==== Utilities ====
+  cmd "ensure_tools"
+    run: |
+      set -e
+      echo "[info] Checking toolchain..."
+      for t in trivy semgrep bandit gitleaks jq; do
+        command -v "$t" >/dev/null || { echo "[error] Missing tool: $t"; exit 2; }
+      done
+      # Optional tools
+      if command -v npm >/dev/null; then echo "[ok] npm found"; else echo "[warn] npm not found (skipping Node audit)"; fi
+      if command -v pip-audit >/dev/null; then echo "[ok] pip-audit found"; else echo "[warn] pip-audit not found (skipping Python audit)"; fi
+      echo "[ok] Toolchain is ready."
+
+  cmd "timestamp"
+    run: |
+      date -u +%Y%m%dT%H%M%SZ
+
+  cmd "mkdir_out"
+    run: |
+      mkdir -p "{{ $.env.OUT_DIR }}"
+
+  # ==== Dependency scans ====
+  cmd "audit_node_dependencies"
+    args: [repo_dir?]
+    run: |
+      set -e
+      cd "{{ repo_dir or $.env.REPO_DIR }}"
+      if ! command -v npm >/dev/null; then
+        echo '{"tool":"npm-audit","skipped":true,"reason":"npm not installed"}'
+        exit 0
+      fi
+      if [ ! -f "package.json" ]; then
+        echo '{"tool":"npm-audit","skipped":true,"reason":"package.json missing"}'
+        exit 0
+      fi
+      npm audit --json || true
+
+  cmd "audit_python_dependencies"
+    args: [repo_dir?, requirements?]
+    run: |
+      set -e
+      cd "{{ repo_dir or $.env.REPO_DIR }}"
+      if ! command -v pip-audit >/dev/null; then
+        echo '{"tool":"pip-audit","skipped":true,"reason":"pip-audit not installed"}'
+        exit 0
+      fi
+      FILE="{{ requirements or $.env.PY_REQUIREMENTS }}"
+      if [ ! -f "$FILE" ]; then
+        echo '{"tool":"pip-audit","skipped":true,"reason":"requirements file missing"}'
+        exit 0
+      fi
+      pip-audit -r "$FILE" -f json || true
+
+  # ==== Containers & filesystem (Trivy) ====
+  cmd "trivy_image"
+    args: [image?]
+    run: |
+      set -e
+      IMG="{{ image or $.env.DOCKER_IMAGE }}"
+      if [ -z "$IMG" ]; then
+        echo '{"tool":"trivy-image","skipped":true,"reason":"image not provided"}'
+        exit 0
+      fi
+      trivy image \
+        --timeout "{{ $.env.TRIVY_TIMEOUT }}" \
+        --severity "{{ $.env.TRIVY_SEVERITY }}" \
+        --format json \
+        $([ "{{ $.env.TRIVY_IGNORE_UNFIXED }}" = "true" ] && echo "--ignore-unfixed") \
+        "$IMG" || true
+
+  cmd "trivy_fs"
+    args: [target?]
+    run: |
+      set -e
+      TGT="{{ target or $.env.TRIVY_TARGET }}"
+      trivy fs \
+        --timeout "{{ $.env.TRIVY_TIMEOUT }}" \
+        --severity "{{ $.env.TRIVY_SEVERITY }}" \
+        --ignorefile "{{ $.env.REPO_DIR }}/.trivyignore" \
+        --format json \
+        "$TGT" || true
+
+  # ==== SAST ====
+  cmd "sast_semgrep"
+    args: [repo_dir?, config?]
+    run: |
+      set -e
+      cd "{{ repo_dir or $.env.REPO_DIR }}"
+      CFG="{{ config or $.env.SEMGREP_CONFIG }}"
+      semgrep --error --json --config "$CFG" || true
+
+  cmd "sast_bandit"
+    args: [repo_dir?, skip?]
+    run: |
+      set -e
+      cd "{{ repo_dir or $.env.REPO_DIR }}"
+      SKIP="{{ skip or $.env.BANDIT_SKIP }}"
+      EXTRA=""
+      [ -n "$SKIP" ] && EXTRA="--skip $SKIP"
+      # Quiet output, JSON format
+      bandit -r . -q -f json $EXTRA || true
+
+  # ==== Secrets ====
+  cmd "secrets_gitleaks"
+    args: [repo_dir?, config?]
+    run: |
+      set -e
+      cd "{{ repo_dir or $.env.REPO_DIR }}"
+      CFG="{{ config or $.env.GITLEAKS_CONFIG }}"
+      if [ -n "$CFG" ] && [ -f "$CFG" ]; then
+        gitleaks detect --no-git --report-format json --report-path /dev/stdout --config "$CFG" || true
+      else
+        gitleaks detect --no-git --report-format json --report-path /dev/stdout || true
+      fi
+
+  # ==== Aggregation & policy ====
+  cmd "aggregate_and_gate"
+    args: [node_json, py_json, trivy_img_json, trivy_fs_json, semgrep_json, bandit_json, secrets_json, out_dir?]
+    run: |
+      set -euo pipefail
+      OUT="{{ out_dir or $.env.OUT_DIR }}"
+      mkdir -p "$OUT"
+      TS="$(date -u +%Y%m%dT%H%M%SZ)"
+      J_OUT="$OUT/{{ $.env.REPORT_BASENAME }}.$TS.json"
+      MD_OUT="$OUT/{{ $.env.REPORT_BASENAME }}.$TS.md"
+
+      # Write raw JSON bundle
+      jq -n \
+        --arg ts "$TS" \
+        --arg repo "{{ $.env.REPO_DIR }}" \
+        --arg image "{{ $.env.DOCKER_IMAGE }}" \
+        --arg trivy_sev "{{ $.env.TRIVY_SEVERITY }}" \
+        --arg semgrep_cfg "{{ $.env.SEMGREP_CONFIG }}" \
+        --arg bandit_skip "{{ $.env.BANDIT_SKIP }}" \
+        --argfile node <(echo '{{node_json}}') \
+        --argfile py <(echo '{{py_json}}') \
+        --argfile timg <(echo '{{trivy_img_json}}') \
+        --argfile tfs <(echo '{{trivy_fs_json}}') \
+        --argfile semgrep <(echo '{{semgrep_json}}') \
+        --argfile bandit <(echo '{{bandit_json}}') \
+        --argfile secrets <(echo '{{secrets_json}}') \
+        '{
+          meta:{generated_at:$ts, repo:$repo, image:$image, trivy_severity:$trivy_sev, semgrep_config:$semgrep_cfg, bandit_skip:$bandit_skip},
+          findings:{
+            dependencies:{node:$node, python:$py},
+            containers:{image:$timg, fs:$tfs},
+            sast:{semgrep:$semgrep, bandit:$bandit},
+            secrets:$secrets
+          }
+        }' > "$J_OUT"
+
+      # Extract counts (best-effort; tools vary)
+      python - "$J_OUT" <<'PY'
+import json,sys
+p=json.load(open(sys.argv[1]))
+def count_trivy(obj):
+  c={"CRITICAL":0,"HIGH":0,"MEDIUM":0,"LOW":0}
+  if not obj or isinstance(obj,dict) and obj.get("skipped"): return c
+  results=obj.get("Results") or []
+  for r in results:
+    for v in r.get("Vulnerabilities") or []:
+      sev=(v.get("Severity") or "").upper()
+      if sev in c: c[sev]+=1
+  return c
+def count_npm(o):
+  if not o or o.get("skipped"): return {"CRITICAL":0,"HIGH":0,"MODERATE":0,"LOW":0}
+  a=o.get("vulnerabilities") or {}
+  # npm uses critical/high/moderate/low
+  return {k.upper():a.get(k,0) for k in ("critical","high","moderate","low")}
+def count_pip(o):
+  if not o or o.get("skipped"): return {"CRITICAL":0,"HIGH":0,"MEDIUM":0,"LOW":0}
+  c={"CRITICAL":0,"HIGH":0,"MEDIUM":0,"LOW":0}
+  for v in o if isinstance(o,list) else []:
+    sev=(v.get("severity") or "").upper()
+    if sev in c: c[sev]+=1
+  return c
+def count_semgrep(o):
+  if not o: return 0
+  r=o.get("results") or []
+  return len(r)
+def count_bandit(o):
+  if not o: return 0
+  return len(o.get("results") or [])
+def count_secrets(o):
+  if not o: return 0
+  # gitleaks report is an array of findings or an object with "findings"
+  if isinstance(o,list): return len(o)
+  return len(o.get("findings") or [])
+f=p["findings"]
+timg=count_trivy(f["containers"]["image"])
+tfs=count_trivy(f["containers"]["fs"])
+npm=count_npm(f["dependencies"]["node"])
+pip=count_pip(f["dependencies"]["python"])
+semgrep=count_semgrep(f["sast"]["semgrep"])
+bandit=count_bandit(f["sast"]["bandit"])
+secrets=count_secrets(f["secrets"])
+summary={
+  "trivy_image":timg,
+  "trivy_fs":tfs,
+  "npm":npm,
+  "pip":pip,
+  "semgrep_issues":semgrep,
+  "bandit_issues":bandit,
+  "secrets":secrets
+}
+print(json.dumps(summary))
+PY
+      SUM=$(python -c 'import sys,json;print(sys.stdin.read())' <<<"$(tail -n +1 "$J_OUT" | jq -c '.') " | jq -r '.') 2>/dev/null || true
+      # Render simple Markdown summary (tolerant if SUM missing)
+      {
+        echo "# Security Report ($TS)"
+        echo
+        echo "Repository: \`{{ $.env.REPO_DIR }}\`"
+        [ -n "{{ $.env.DOCKER_IMAGE }}" ] && echo "Image: \`{{ $.env.DOCKER_IMAGE }}\`"
+        echo
+        echo "## Summary"
+        if [ -n "$SUM" ] && [ "$SUM" != "null" ]; then
+          echo '```json'
+          echo "$SUM"
+          echo '```'
+        else
+          echo "_Summary unavailable (parse error)_. See raw JSON."
+        fi
+        echo
+        echo "## Artifacts"
+        echo "- Raw JSON: \`$J_OUT\`"
+      } > "$MD_OUT"
+
+      echo "$J_OUT"
+      echo "$MD_OUT"
+
+      # Gate by thresholds when possible (use Trivy FS + Image + secrets primary, npm/pip map critical/high heuristically)
+      CRIT=$(( $(jq '(.findings.containers.image | if .skipped then 0 else ([.Results[]?.Vulnerabilities[]?.Severity] | map(select(.=="CRITICAL")) | length) end) + (.findings.containers.fs | if .skipped then 0 else ([.Results[]?.Vulnerabilities[]?.Severity] | map(select(.=="CRITICAL")) | length) end)' "$J_OUT") ))
+      HIGH=$(( $(jq '(.findings.containers.image | if .skipped then 0 else ([.Results[]?.Vulnerabilities[]?.Severity] | map(select(.=="HIGH")) | length) end) + (.findings.containers.fs | if .skipped then 0 else ([.Results[]?.Vulnerabilities[]?.Severity] | map(select(.=="HIGH")) | length) end)' "$J_OUT") ))
+      SECRETS=$(( $(jq 'if (.findings.secrets | type)=="array" then (.findings.secrets | length) else (.findings.secrets.findings // [] | length) end' "$J_OUT") ))
+      [ "$CRIT" -ge "{{ $.env.FAIL_ON_CRITICAL }}" ] && { echo "[fail] Critical vulnerabilities: $CRIT >= {{ $.env.FAIL_ON_CRITICAL }}"; exit 3; }
+      [ "$HIGH" -ge "{{ $.env.FAIL_ON_HIGH }}" ] && { echo "[fail] High vulnerabilities: $HIGH >= {{ $.env.FAIL_ON_HIGH }}"; exit 4; }
+      [ "$SECRETS" -ge "{{ $.env.FAIL_ON_SECRETS }}" ] && { echo "[fail] Secrets found: $SECRETS >= {{ $.env.FAIL_ON_SECRETS }}"; exit 5; }
+      echo "[ok] Policy thresholds satisfied."
+
+  # ==== Baseline management ====
+  cmd "write_baseline"
+    args: [json_report_path]
+    run: |
+      set -e
+      cp "{{json_report_path}}" "{{ $.env.BASELINE_FILE }}"
+      echo "[ok] Baseline updated at {{ $.env.BASELINE_FILE }}"
+
+  cmd "compare_with_baseline"
+    args: [json_report_path, baseline_path?]
+    run: |
+      set -e
+      BL="{{ baseline_path or $.env.BASELINE_FILE }}"
+      if [ ! -f "$BL" ]; then
+        echo "[warn] Baseline missing at $BL"; exit 0
+      fi
+      # Very simple regression detector: size of arrays increases
+      python - "$BL" "{{json_report_path}}" <<'PY'
+import json,sys
+bl=json.load(open(sys.argv[1]))
+cur=json.load(open(sys.argv[2]))
+def count_trivy(obj):
+  tot=0
+  if obj and not obj.get("skipped"):
+    for r in obj.get("Results") or []:
+      tot+=len(r.get("Vulnerabilities") or [])
+  return tot
+def count(obj):
+  if isinstance(obj,list): return len(obj)
+  if isinstance(obj,dict) and "findings" in obj: return len(obj["findings"] or [])
+  return 0
+def semgrep(o): return len((o or {}).get("results") or [])
+def bandit(o): return len((o or {}).get("results") or [])
+blv = count_trivy(bl.get("findings",{}).get("containers",{}).get("image")) + count_trivy(bl.get("findings",{}).get("containers",{}).get("fs"))
+curv = count_trivy(cur.get("findings",{}).get("containers",{}).get("image")) + count_trivy(cur.get("findings",{}).get("containers",{}).get("fs"))
+bls = count(bl.get("findings",{}).get("secrets"))
+curs = count(cur.get("findings",{}).get("secrets"))
+blsg=semgrep(bl.get("findings",{}).get("sast",{}).get("semgrep"))
+cursg=semgrep(cur.get("findings",{}).get("sast",{}).get("semgrep"))
+blbd=bandit(bl.get("findings",{}).get("sast",{}).get("bandit"))
+curbd=bandit(cur.get("findings",{}).get("sast",{}).get("bandit"))
+regress={}
+if curv>blv: regress["vulns"]= {"baseline":blv,"current":curv}
+if curs>bls: regress["secrets"]={"baseline":bls,"current":curs}
+if cursg>blsg: regress["semgrep"]={"baseline":blsg,"current":cursg}
+if curbd>blbd: regress["bandit"]={"baseline":blbd,"current":curbd}
+print(json.dumps(regress))
+PY
+
+  # ==== Delegation ====
+  cmd "delegate_to_agent"
+    args: [agent_id, prompt]
+    run: |
+      echo "[delegate] → {{agent_id}}"
+      echo "{{prompt}}"
+      # Real runtime would call: facet run "{{agent_id}}" "{{prompt}}"
+
+@intents
+  # ---------- 1) Full security audit ----------
+  intent "Full security audit"
+    match: /.+/
+    steps:
+      - tool: cmd/ensure_tools
+      - tool: cmd/mkdir_out
+      - tool: cmd/timestamp
+        save_as: ts
+      - tool: cmd/audit_node_dependencies
+        save_as: node_json
+      - tool: cmd/audit_python_dependencies
+        save_as: py_json
+      - tool: cmd/trivy_image
+        save_as: trivy_img_json
+      - tool: cmd/trivy_fs
+        save_as: trivy_fs_json
+      - tool: cmd/sast_semgrep
+        save_as: semgrep_json
+      - tool: cmd/sast_bandit
+        save_as: bandit_json
+      - tool: cmd/secrets_gitleaks
+        save_as: secrets_json
+      - tool: cmd/aggregate_and_gate
+        with:
+          node_json: "{{node_json}}"
+          py_json: "{{py_json}}"
+          trivy_img_json: "{{trivy_img_json}}"
+          trivy_fs_json: "{{trivy_fs_json}}"
+          semgrep_json: "{{semgrep_json}}"
+          bandit_json: "{{bandit_json}}"
+          secrets_json: "{{secrets_json}}"
+        save_as: outputs
+      - tool: cmd/compare_with_baseline
+        with:
+          json_report_path: "{{outputs[0]}}"
+        description: "Compare latest report with baseline to detect regressions."
+      - tool: cmd/delegate_to_agent
+        with:
+          agent_id: "{{ $.env.CICD_AGENT_ID }}"
+          prompt: "Attach artifacts {{outputs}} to CI job and (optionally) fail pipeline if previous step non-zero."
+
+  # ---------- 2) Focused scans ----------
+  intent "Scan dependencies only"
+    match: /.+/
+    steps:
+      - tool: cmd/ensure_tools
+      - tool: cmd/audit_node_dependencies
+      - tool: cmd/audit_python_dependencies
+
+  intent "Scan container image"
+    match: /.+/
+    slots:
+      image: $1
+    steps:
+      - tool: cmd/ensure_tools
+      - tool: cmd/trivy_image
+        with: { image: "{{image}}" }
+
+  intent "Scan filesystem"
+    match: /.+/
+    slots:
+      path: $1 | default_if_empty("{{ $.env.TRIVY_TARGET }}")
+    steps:
+      - tool: cmd/ensure_tools
+      - tool: cmd/trivy_fs
+        with: { target: "{{path}}" }
+
+  intent "SAST scan"
+    match: /.+/
+    steps:
+      - tool: cmd/ensure_tools
+      - tool: cmd/sast_semgrep
+      - tool: cmd/sast_bandit
+
+  intent "Secrets review"
+    match: /.+/
+    steps:
+      - tool: cmd/ensure_tools
+      - tool: cmd/secrets_gitleaks
+
+  # ---------- 3) Policy & baselines ----------
+  intent "Set baseline from last report"
+    match: /.+/
+    slots:
+      json_report_path: $1 | trim | non_empty
+    steps:
+      - tool: cmd/write_baseline
+        with: { json_report_path: "{{json_report_path}}" }
+        description: "DANGEROUS: Overwrites approved baseline."
+
+  intent "Compare report with baseline"
+    match: /.+/
+    slots:
+      json_report_path: $1 | trim | non_empty
+    steps:
+      - tool: cmd/compare_with_baseline
+        with: { json_report_path: "{{json_report_path}}" }
+
+  # ---------- 4) Supply-chain quick helpers ----------
+  intent "Generate SBOM with Trivy"
+    match: /.+/
+    slots:
+      target: $1 | default_if_empty("{{ $.env.REPO_DIR }}")
+    steps:
+      - tool: cmd/mkdir_out
+      - tool: cmd/timestamp
+        save_as: ts
+      - tool: cmd/ensure_tools
+      - tool: cmd/trivy_fs
+        with: { target: "{{target}}" }
+        save_as: tfs
+      - generate_plan:
+          prompt: |
+            From Trivy FS JSON ({{tfs}}), produce a minimal SPDX-like SBOM summary as Markdown:
+            - Packages (name@version) by ecosystem
+            - Note any duplicate or conflicting versions
+            Output only Markdown.
+          save_as: sbom_md
+      - tool: cmd/mkdir_out
+      - tool: cmd/timestamp
+        save_as: ts2
+      - run:
+          - |
+            echo "{{sbom_md}}" > "{{ $.env.OUT_DIR }}/sbom-{{ts2}}.md"
+            echo "[ok] SBOM written to {{ $.env.OUT_DIR }}/sbom-{{ts2}}.md"
+
+@hints
+  - "Full security audit"
+  - "Scan dependencies only"
+  - "Scan container image myorg/app:1.2.3"
+  - "Scan filesystem ./"
+  - "SAST scan"
+  - "Secrets review"
+  - "Set baseline from last report ./security/security-report.20240101T120000Z.json"
+  - "Compare report with baseline ./security/security-report.20240110T120000Z.json"
+  - "Generate SBOM with Trivy ./"
+
+@notes
+  - Keep credentials out of code. If you must validate secret managers (Vault, AWS Secrets Manager), do so by verifying clients are used (Semgrep patterns) rather than embedding access keys.
+  - Network access downloads vulnerability DBs and rulesets; pin versions of tools in CI images for reproducibility.
+  - Policy gating is conservative and centers on container/filesystem vulns + secrets. You can extend the gating logic to include npm/pip severities per your risk tolerance.
+  - Baselines should be reviewed and small. Never use baselines to hide active, untriaged issues.
+  - Designed to collaborate with the CI/CD Conductor (attach artifacts, enforce gates) and the Git Orchestrator (open PRs to address dependency bumps or to add ignore files with justification).

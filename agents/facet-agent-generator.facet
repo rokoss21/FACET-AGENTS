@@ -1,0 +1,410 @@
+@system
+  id: "agent.facet.generator.v2.0"
+  version: "2.0"
+  title: "FACET Agent Generator"
+  description: "Generates production-ready FACET agent specs from a natural-language brief or structured JSON. Enforces FACET v1.x best practices, validates input with schema/policy guardrails, and renders clean, reproducible, and executable agent definitions. Understands briefs in multiple languages; output is always English unless specified via translations."
+  locale: "en-US"
+  safety:
+    dry_run: false
+    confirm_dangerous_ops: false
+    allow_network: false
+  io:
+    shell: "/bin/bash"
+    project_root: "$PWD"
+
+@env
+  required: {}
+  optional:
+    OUTPUT_DIR: "./generated_agents"    # Where .facet files are written
+    DEFAULT_LOCALE: "en-US"             # Fallback locale for generated agents
+    PREVIEW_ONLY: "false"               # false | true | diff (prepare output but don't overwrite)
+    FORCE_OVERWRITE: "false"            # true => allow overwrite if file exists
+    TEMPLATE_NAME: "default"            # default | orchestrator | cli | retrieval | webhook
+    POLICY_PATH: ""                     # Optional YAML/INI-like policy file
+    FAIL_ON_WARNINGS: "false"           # Elevate warnings to errors
+    ID_AUTOBUMP: "none"                 # none | patch | minor (auto-bump version when id/name collision)
+    ENABLE_I18N: "true"                 # Accept localized briefs; normalize to English output
+    LICENSE: ""                         # e.g., "MIT" | "Apache-2.0" | "" to skip
+    COPYRIGHT_HOLDER: ""                # Used when LICENSE provided
+    COPYRIGHT_YEAR: ""                  # Defaults to current year if empty
+    SCP_FORCE_CLASSIC: "false"          # Placeholder for orchestrator preset scaffolds
+
+@lenses
+  # Lightweight, commonly used lenses for brief normalization and rendering.
+  trim(s:str) -> str
+  kebab_case(s:str) -> str
+  non_empty(x:any) -> any
+  boolify(x:any) -> bool
+
+@fs
+  # === Base agent template (filled from normalized brief) ===
+  template "agent_skeleton.facet":
+    mode: "create_or_overwrite"
+    path: "{{ ($.env.OUTPUT_DIR ?? './generated_agents') }}/{{ id|kebab_case }}.facet"
+    content: |
+      @system
+        id: "{{ id }}"
+        version: "{{ version }}"
+        title: "{{ title }}"
+        description: "{{ description }}"
+        locale: "{{ locale }}"
+        safety:
+          dry_run: {{ safety.dry_run }}
+          confirm_dangerous_ops: {{ safety.confirm_dangerous_ops }}
+          allow_network: {{ safety.allow_network }}
+        io:
+          shell: "{{ io.shell }}"
+          project_root: "{{ io.project_root }}"
+
+      @env
+        required: {{ env.required }}
+        optional:
+      {{- "\n" + env.optional | indent(10) }}
+
+      @lenses
+      {{- "\n" + lenses | indent(6) }}
+
+      @fs
+      {{- "\n" + fs | indent(6) }}
+
+      @tools
+      {{- "\n" + tools | indent(6) }}
+
+      @intents
+      {{- "\n" + intents | indent(6) }}
+
+      @hints
+      {{- "\n" + hints | indent(6) }}
+
+      @notes
+      {{- "\n" + notes | indent(6) }}
+
+  # Optional partials library (teams can include these via brief.fs)
+  template "partials/common_lenses.facet":
+    mode: "create_or_skip"
+    path: "{{ ($.env.OUTPUT_DIR ?? './generated_agents') }}/_partials/common_lenses.facet"
+    content: |
+      trim(s:str) -> str
+      kebab_case(s:str) -> str
+      non_empty(x:any) -> any
+      boolify(x:any) -> bool
+
+  # Optional LICENSE boilerplates (emitted only if LICENSE is set in env)
+  template "license_header.txt":
+    mode: "create_or_skip"
+    path: "{{ ($.env.OUTPUT_DIR ?? './generated_agents') }}/_partials/LICENSE.txt"
+    content: |
+      {{ license_header }}
+
+  # Optional: minimal generator smoke test scaffold (opt-in in hints)
+  template "generator_smoke.md":
+    mode: "create_or_skip"
+    path: "{{ ($.env.OUTPUT_DIR ?? './generated_agents') }}/_tests/SMOKE.md"
+    content: |
+      # Generator Smoke Test
+      - Validate brief schema ✅
+      - Apply policy ✅
+      - Normalize defaults ✅
+      - Render template ✅
+      - Format and persist ✅
+
+@tools
+  # --- Environment sanity checks ------------------------------------------------
+  cmd "doctor"
+    run: |
+      echo "[info] Running environment checks…"
+      command -v jq >/dev/null 2>&1 || echo "[warn] jq not found — schema validation will be reduced."
+      command -v sed >/dev/null 2>&1 || { echo "[error] sed missing"; exit 2; }
+      DIR="${OUTPUT_DIR:-./generated_agents}"
+      mkdir -p "$DIR" 2>/dev/null || true
+      test -w "$DIR" || { echo "[error] OUTPUT_DIR not writable: $DIR"; exit 2; }
+      echo "[ok] Environment looks good."
+
+  # --- Brief validation (shape + basic types) ----------------------------------
+  cmd "validate_brief"
+    args: [brief_json]
+    run: |
+      BRIEF_RAW='{{brief_json}}'
+      # Accept multilingual briefs; here we focus on schema presence.
+      if command -v jq >/dev/null 2>&1; then
+        echo "$BRIEF_RAW" | jq -e . >/dev/null || { echo "[error] Brief is not valid JSON"; exit 1; }
+        # Required top-level keys (supports both string and object for some fields)
+        echo "$BRIEF_RAW" | jq -e '
+          has("id") and has("version") and has("title") and has("description") and
+          has("locale") and has("safety") and has("io") and
+          (has("env") or (has("env_required") and has("env_optional"))) and
+          has("lenses") and has("fs") and has("tools") and has("intents") and
+          has("hints") and has("notes")
+        ' >/dev/null || { echo "[error] Missing one or more required keys"; exit 1; }
+        # Safety block keys
+        echo "$BRIEF_RAW" | jq -e '.safety | has("dry_run") and has("confirm_dangerous_ops") and has("allow_network")' >/dev/null || { echo "[error] safety.* keys missing"; exit 1; }
+        # IO keys
+        echo "$BRIEF_RAW" | jq -e '.io | has("shell") and has("project_root")' >/dev/null || { echo "[error] io.* keys missing"; exit 1; }
+      else
+        echo "$BRIEF_RAW" | grep -q '"id"' || { echo "[error] Missing id"; exit 1; }
+        echo "$BRIEF_RAW" | grep -q '"safety"' || { echo "[error] Missing safety"; exit 1; }
+      fi
+      echo "[ok] Brief validated."
+
+  # --- Policy guardrails (deny risky content unless explicitly allowed) --------
+  cmd "apply_policy"
+    args: [brief_json]
+    run: |
+      [ -z "${POLICY_PATH}" ] && { echo "[skip] No policy file set."; exit 0; }
+      echo "[info] Applying policy from ${POLICY_PATH}…"
+      BRIEF_TXT="$(echo '{{brief_json}}' | sed 's/\\n/\n/g')"
+      if echo "$BRIEF_TXT" | grep -Eqs 'rm -rf|mkfs|:(){:|:&};:'; then
+        if ! grep -qE 'allow_dangerous\s*:\s*true' "${POLICY_PATH}" 2>/dev/null; then
+          echo "[error] Policy denies dangerous tools (rm -rf/mkfs/forkbomb)"; exit 3;
+        fi
+      fi
+      echo "[ok] Policy checks passed."
+
+  # --- ID & version validation + optional autobump -----------------------------
+  cmd "enforce_id_and_version"
+    args: [brief_json]
+    run: |
+      BRIEF='{{brief_json}}'
+      OUTDIR="${OUTPUT_DIR:-./generated_agents}"
+      if command -v jq >/dev/null 2>&1; then
+        ID=$(echo "$BRIEF" | jq -r '.id')
+        VER=$(echo "$BRIEF" | jq -r '.version')
+      else
+        ID=$(echo "$BRIEF" | sed -n 's/.*"id"[[:space:]]*:[[:space:]]*"\([^"]\+\)".*/\1/p' | head -n1)
+        VER=$(echo "$BRIEF" | sed -n 's/.*"version"[[:space:]]*:[[:space:]]*"\([^"]\+\)".*/\1/p' | head -n1)
+      fi
+      FILE="$OUTDIR/$(echo "$ID" | tr '[:upper:]' '[:lower:]' | sed 's/[^a-z0-9._-]/-/g').facet"
+      # Simple semver check X.Y[.Z]
+      echo "$VER" | grep -Eq '^[0-9]+\.[0-9]+(\.[0-9]+)?$' || { echo "[error] version is not semver-like: $VER"; exit 1; }
+      if [ -f "$FILE" ] && [ "${ID_AUTOBUMP:-none}" != "none" ]; then
+        IFS=. read -r MA MI PA <<EOF
+$VER
+EOF
+        PA=${PA:-0}
+        case "${ID_AUTOBUMP}" in
+          patch) PA=$((PA+1));;
+          minor) MI=$((MI+1)); PA=0;;
+          *) ;;
+        esac
+        NEWVER="${MA}.${MI}.${PA}"
+        if command -v jq >/dev/null 2>&1; then
+          echo "$BRIEF" | jq --arg nv "$NEWVER" '.version = $nv'
+        else
+          echo "$BRIEF" | sed "s/\"version\"[[:space:]]*:[[:space:]]*\"$VER\"/\"version\":\"$NEWVER\"/"
+        fi
+      else
+        echo "$BRIEF"
+      fi
+
+  # --- Normalize defaults & shape (accept flexible briefs, emit canonical form)-
+  cmd "normalize_brief_defaults"
+    args: [brief_json]
+    run: |
+      BRIEF='{{brief_json}}'
+      DEFLOC="${DEFAULT_LOCALE:-en-US}"
+      if command -v jq >/dev/null 2>&1; then
+        # Support both old (env_optional/env_required) and new (env.required/env.optional)
+        echo "$BRIEF" | jq --arg defloc "$DEFLOC" --arg now "$(date -u +'%Y-%m-%dT%H:%M:%SZ')" '
+          .locale = (.locale // $defloc) |
+          .safety = {
+            dry_run: (.safety.dry_run // false),
+            confirm_dangerous_ops: (.safety.confirm_dangerous_ops // false),
+            allow_network: (.safety.allow_network // false)
+          } |
+          .io.shell = (.io.shell // "/bin/bash") |
+          .io.project_root = (.io.project_root // "$PWD") |
+          .env = ( if has("env") then .env else { required: (.env_required // {}), optional: (.env_optional // "") } end ) |
+          .lenses = (.lenses // "# No custom lenses") |
+          .fs = (.fs // "# No filesystem templates") |
+          .tools = (.tools // "# No tools") |
+          .intents = (.intents // "# No intents") |
+          .hints = (.hints // "# No hints") |
+          .notes = ( ( .notes // "" ) + "\n- Generated at (UTC): " + $now )
+        '
+      else
+        echo "$BRIEF"
+      fi
+
+  # --- Optional license header generation -------------------------------------
+  cmd "build_license_header"
+    run: |
+      [ -z "${LICENSE}" ] && { echo ""; exit 0; }
+      YEAR="${COPYRIGHT_YEAR:-$(date +%Y)}"
+      HOLDER="${COPYRIGHT_HOLDER:-Your Company}"
+      case "$LICENSE" in
+        MIT)
+          cat <<EOF
+Copyright (c) $YEAR $HOLDER
+Licensed under the MIT License.
+EOF
+          ;;
+        "Apache-2.0"|"Apache 2.0")
+          cat <<EOF
+Copyright (c) $YEAR $HOLDER
+Licensed under the Apache License, Version 2.0.
+EOF
+          ;;
+        *)
+          echo "Copyright (c) $YEAR $HOLDER"
+          ;;
+      esac
+
+  # --- Ensure output dir & overwrite guard -------------------------------------
+  cmd "ensure_output_dir"
+    run: |
+      DIR="${OUTPUT_DIR:-./generated_agents}"
+      mkdir -p "$DIR"
+      [ -w "$DIR" ] || { echo "[error] Cannot write to $DIR"; exit 2; }
+      echo "[ok] OUTPUT_DIR ready: $DIR"
+
+  cmd "guard_overwrite"
+    args: [agent_id]
+    run: |
+      OUTDIR="${OUTPUT_DIR:-./generated_agents}"
+      FILE="$OUTDIR/$(echo '{{agent_id}}' | tr '[:upper:]' '[:lower:]' | sed 's/[^a-z0-9._-]/-/g').facet"
+      if [ -f "$FILE" ] && [ "${FORCE_OVERWRITE:-false}" != "true" ] && [ "${PREVIEW_ONLY:-false}" != "diff" ]; then
+        echo "[error] File exists: $FILE (set FORCE_OVERWRITE=true or PREVIEW_ONLY=diff)"; exit 3;
+      fi
+      echo "[ok] Overwrite guard passed for: $FILE"
+
+  # --- Pretty printing / formatting -------------------------------------------
+  cmd "format_facet"
+    args: [content]
+    run: |
+      # Normalize trailing whitespace and ensure newline at EOF
+      printf '%s\n' '{{content}}' | sed -E 's/[[:space:]]+$//' | awk '{print} END{print ""}'
+
+  # --- Diff preview (best-effort; shows existing vs to-be-rendered template) ---
+  cmd "diff_preview"
+    args: [path, next_content]
+    run: |
+      if [ "${PREVIEW_ONLY:-false}" != "diff" ]; then
+        echo "[skip] PREVIEW_ONLY != diff"
+        exit 0
+      fi
+      TMP=$(mktemp)
+      printf "%s" '{{next_content}}' > "$TMP"
+      if [ -f "{{path}}" ]; then
+        echo "----- DIFF (current vs new) -----"
+        diff -u "{{path}}" "$TMP" || true
+        echo "----- END DIFF -----"
+      else
+        echo "[info] No existing file at {{path}}; showing new content:"
+        cat "$TMP"
+      fi
+      rm -f "$TMP"
+
+  # --- Render orchestrator (signals engine to apply @fs templates) -------------
+  cmd "render_agent_from_template"
+    args: [normalized_json, license_header]
+    run: |
+      # FACET engines will render @fs templates using the current data context.
+      # This command exists as a readable step boundary.
+      echo "[ok] Rendering agent template… (engine will materialize files)"
+
+@intents
+  # Primary workflow:
+  # - Validate → Policy → Enforce ID/Version → Normalize → License → Ensure DIR
+  # - Guard overwrite → Render → (Optional) Diff preview
+  intent "Generate FACET agent from JSON"
+    match: /.+/
+    slots:
+      brief_json: $1 | trim | non_empty
+    steps:
+      - tool: cmd/doctor
+      - tool: cmd/validate_brief
+        with: { brief_json: "{{brief_json}}" }
+      - tool: cmd/apply_policy
+        with: { brief_json: "{{brief_json}}" }
+      - tool: cmd/enforce_id_and_version
+        with: { brief_json: "{{brief_json}}" }
+        save_as: ver_fixed
+      - tool: cmd/normalize_brief_defaults
+        with: { brief_json: "{{ver_fixed}}" }
+        save_as: normalized
+      - tool: cmd/build_license_header
+        save_as: license_header
+      - tool: cmd/ensure_output_dir
+      - tool: cmd/guard_overwrite
+        with: { agent_id: "{{ normalized.id }}" }
+      - tool: cmd/render_agent_from_template
+        with:
+          normalized_json: "{{normalized}}"
+          license_header: "{{license_header}}"
+      # Optional diff view if PREVIEW_ONLY=diff; best-effort (shows formatted normalized brief)
+      - tool: cmd/format_facet
+        with: { content: "{{ normalized | tostring }}" }
+        save_as: formatted_preview
+      - tool: cmd/diff_preview
+        with:
+          path: "{{ ($.env.OUTPUT_DIR ?? './generated_agents') }}/{{ normalized.id|kebab_case }}.facet"
+          next_content: "{{formatted_preview}}"
+
+@hints
+  - |
+    Generate an agent (minimal):
+    ```json
+    {
+      "id": "agent.example.hello.v1",
+      "version": "1.0.0",
+      "title": "Hello Agent",
+      "description": "A minimal FACET agent that replies with a greeting.",
+      "locale": "en-US",
+      "safety": { "dry_run": false, "confirm_dangerous_ops": false, "allow_network": false },
+      "io": { "shell": "/bin/bash", "project_root": "$PWD" },
+      "env": { "required": {}, "optional": "GREETING: \"Hello\"" },
+      "lenses": "# No custom lenses needed.",
+      "fs": "# No filesystem templates needed.",
+      "tools": "cmd \"say_hello\"\n  args: [name]\n  run: |\n    echo \"${GREETING:-Hello}, ${name}!\"",
+      "intents": "intent \"Greet someone\"\n  match: /greet (.+)/i\n  slots:\n    name: $1\n  steps:\n    - tool: cmd/say_hello\n      with: { name: \"{{name}}\" }",
+      "hints": "- greet Alice\n- greet the world",
+      "notes": "- Deterministic and simple."
+    }
+    ```
+  - |
+    Generate an orchestrator-style agent (uses a preset later in your own brief.fs):
+    ```json
+    {
+      "id": "agent.ops.orchestrator.v1",
+      "version": "1.0.0",
+      "title": "Ops Orchestrator",
+      "description": "SSH/Docker/systemd orchestration with safe defaults.",
+      "locale": "en-US",
+      "safety": { "dry_run": true, "confirm_dangerous_ops": true, "allow_network": true },
+      "io": { "shell": "/bin/bash", "project_root": "$PWD" },
+      "env": { "required": {}, "optional": "SSH_HOST: \"\"\nSSH_USER: \"root\"" },
+      "lenses": "trim(s:str) -> str\nkebab_case(s:str) -> str\nnon_empty(x:any) -> any\nboolify(x:any) -> bool",
+      "fs": "# (Optional) Include partials or extra templates here",
+      "tools": "# Define your ssh tools here",
+      "intents": "# Define your intents here",
+      "hints": "- Test connection to 203.0.113.10 as ubuntu",
+      "notes": "- Uses dry_run by default"
+    }
+    ```
+  - |
+    Multilingual brief example (the generator understands, output remains English):
+    ```json
+    {
+      "id": "agent.demo.multi.v1",
+      "version": "1.0.0",
+      "title": "Привет Мир / Hola Mundo",
+      "description": "Агент приветствует на разных языках / El agente saluda en varios idiomas.",
+      "locale": "ru-RU",
+      "safety": { "dry_run": false, "confirm_dangerous_ops": false, "allow_network": false },
+      "io": { "shell": "/bin/bash", "project_root": "$PWD" },
+      "env": { "required": {}, "optional": "LANGS: \"en,ru,es\"" },
+      "lenses": "# …",
+      "fs": "# …",
+      "tools": "# …",
+      "intents": "# …",
+      "hints": "- greet in ru\n- greet in es",
+      "notes": "- Generated from a multilingual brief"
+    }
+    ```
+
+@notes
+  - Workflow: **doctor → validate → policy → enforce id/version → normalize → license → ensure dir → guard overwrite → render → (optional) diff**.
+  - Reproducibility: formatter removes trailing whitespace and guarantees a newline at EOF.
+  - Safety: policy guard blocks dangerous snippets unless explicitly allowed; set `FAIL_ON_WARNINGS=true` to make warnings fatal.
+  - Internationalization: accepts briefs written in other languages (titles/descriptions/hints). The spec output remains English unless your brief provides localized content explicitly.
+  - Extensibility: drop additional preset templates or partials into `@fs` and reference them from your brief’s `fs` block.
