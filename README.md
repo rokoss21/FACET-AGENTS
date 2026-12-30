@@ -1,13 +1,16 @@
-# FACET Agents: An Ecosystem of AI-Powered Tooling
+# FACET Agents | Orchestrator and specialist templates
 
-[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
-[![Spec: FACET v2.0](https://img.shields.io/badge/Spec-FACET%20v2.0-blue.svg)](https://github.com/rokoss21/FACET)
-[![Orchestrator: v2.1.0](https://img.shields.io/badge/Orchestrator-v2.1.0-green.svg)](./orchestrator.facet)
-[![Agents: 15 Total](https://img.shields.io/badge/Agents-15%20Total-blue.svg)](./README.md#the-specialized-agents)
-[![Status: Active Development](https://img.shields.io/badge/Status-Active%20Development-brightgreen.svg)](https://github.com/rokoss21/FACET-agents)
-[![Performance: 6.7x Faster](https://img.shields.io/badge/Performance-6.7x%20Faster-orange.svg)](./README.md#real-world-orchestration-in-action)
-[![Evolution: Self-Improving](https://img.shields.io/badge/Evolution-Self--Improving-purple.svg)](./orchestrator.facet)
-[![Sub-Agents: Dynamic](https://img.shields.io/badge/Sub--Agents-Dynamic-blue.svg)](./README.md#real-evolution-scenarios)
+[Orchestrator 2.1.0](./orchestrator.facet) · [Specialist files](./agents/) · [License](./LICENSE)
+
+Use this repository to study how a task is broken down and delegated.
+The orchestrator and agent version numbers describe these templates, not
+a FACET language edition. Their host-specific sections such as `@env` are
+not portable inputs for `facet-fct`.
+
+For a new request contract, start with the [Rust compiler](https://github.com/rokoss21/facet-compiler#first-request)
+and [FACET 2.1.3 or the opt-in 2.2.0-alpha.11 preview](https://github.com/rokoss21/facet-standard).
+Move one task's inputs and messages first. Keep process execution, credentials
+and delegation in the host. A template does not grant tool authorization.
 
 ---
 
@@ -42,10 +45,10 @@ This moment was possible only because the FACET ecosystem provides a formal blue
 This repository cannot be understood in isolation. It is the application layer of a complete stack for AI engineering.
 
 *   [**`rokoss21/FACET`**](https://github.com/rokoss21/FACET)  
-    **The Language.** The formal specification that defines how to write an agent. It provides the grammar and structure for determinism.
+    **Historical language tools.** The v1 Python package and draft grammar, separate from the current standard.
 
 *   [**`rokoss21/FACET_mcp`**](https://github.com/rokoss21/FACET_mcp)  
-    **The Runtime.** The Master Control Program. This is the interpreter that parses `.facet` files and executes the agent's logic, connecting the declarative plan to real-world actions.
+    **Legacy MCP server.** A separate tool interface, not the Rust compiler or a general executor for every template.
 
 *   [**`rokoss21/rmcp-protocol`**](https://github.com/rokoss21/rmcp-protocol)  
     **The Protocol.** The communication layer. This protocol will define how agents running on different MCPs can discover, query, and collaborate with each other, forming a decentralized network of specialized skills.
@@ -1168,7 +1171,7 @@ tar -czf evolution_backup_$(date +%Y%m%d).tar.gz ./agents/_sub-agents/ ./agents/
 
 ## Links & Resources
 
-- [**FACET Language Specification**](https://github.com/rokoss21/FACET) - The formal grammar and structure
+- [**FACET language standard**](https://github.com/rokoss21/facet-standard) - Production and preview editions
 - [**FACET Runtime (MCP)**](https://github.com/rokoss21/FACET_mcp) - The execution engine
 - [**rmcp-protocol**](https://github.com/rokoss21/rmcp-protocol) - Inter-agent communication protocol
 - [**Wasp Framework**](https://wasp-lang.dev/) - Full-stack web development platform
