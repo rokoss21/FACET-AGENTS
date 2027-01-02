@@ -66,6 +66,44 @@ exposure and rule. A mock for a function with parameters validates the
 result, not a call with invented arguments. Only the SDK checks here
 exercise real handler entry, result validation and replay.
 
+## Generated proposals
+
+A successful build answers **is this contract well formed?** It does not
+answer **may this host bind a handler to it?** These are separate checks.
+
+The host selects one of three fixed tasks. Its [registry](registry.py)
+pins the exact source bytes for each task. A generator can supply only
+proposal bytes, not a path, handler, approval or new registry. For example,
+in trusted host code with an existing `Demo` instance:
+
+```python
+session = host.bind("analyze", proposal=candidate_bytes, in_scope=True, permitted=False)
+```
+
+An unrecognized source raises `ValueError` before compilation or binding.
+An exact copy still needs runtime permission: this session will deny the
+call with `F454`. The host compiles the checked bytes in a fresh directory
+without sibling modules. This example supports standalone files only.
+The SHA-256 pin covers raw bytes, including whitespace, and is not the
+FACET document hash, an identity check or a signature.
+
+**Updating a fixture is a separate maintainer decision:**
+
+1. Keep generated output outside trusted code. Review the diff, input and
+   result limits, tools, effects, policy, budget and negative tests. Do not
+   execute generated commands or accept an imported dependency here.
+2. After independent human approval, a maintainer updates the reviewed
+   fixture and its matching pin in a separate trusted change. Never derive
+   the active registry at startup from the submitted files. A new task
+   also needs a host-selected handler and its own tests.
+3. Run `bash starters/check.sh`. [The regressions](test_registry.py)
+   include malformed input, valid scope expansion, removal of permission
+   or confirmation, and a simulated pin rotation. None changes real pins.
+
+The host code, registry and runtime must be outside the generator's write
+access. This is a review procedure, not automatic enforcement of GitHub
+review rules or a sandbox for running untrusted Python.
+
 ## Where the boundary sits
 
 1. The host chooses a fixed contract and supplies trusted booleans. All

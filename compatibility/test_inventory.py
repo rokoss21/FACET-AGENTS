@@ -14,6 +14,19 @@ OK = subprocess.CompletedProcess([], 0, b"Build completed successfully!", b"")
 
 
 class InventoryTests(unittest.TestCase):
+    def test_every_legacy_template_has_a_migration_note(self):
+        guide = (check.ROOT / "README.md").read_text(encoding="utf-8")
+        catalog = guide.split("## Migration catalog", 1)[1].split("\n## ", 1)[0]
+        for row in json.loads(check.BASELINE.read_bytes())["templates"]:
+            suffix = f"]({row['path']}) | "
+            notes = [
+                line.split(suffix, 1)[1].strip(" |")
+                for line in catalog.splitlines()
+                if suffix in line
+            ]
+            self.assertEqual(len(notes), 1, row["path"])
+            self.assertTrue(notes[0], row["path"])
+
     def test_inventory_covers_every_original_template_once(self):
         manifest = json.loads(check.BASELINE.read_bytes())
         rows = manifest["templates"]

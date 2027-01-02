@@ -3,12 +3,18 @@
 import argparse
 import hashlib
 import json
+import sys
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
 import facet_runtime as facet
 
-ROOT = Path(__file__).resolve().parent
+if __name__ == "__main__" and sys.flags.isolated:
+    # -I drops the script directory. Add only this host directory, never the caller's cwd.
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+from registry import admitted_source
+
 TOOLS = {
     "analyze": ("Project.summary", {"project": "demo"}),
     "review": ("Review.inspect", {"change": "PR-17"}),
@@ -39,15 +45,20 @@ class Demo:
         self.scope = digest("demo-workspace")
         facet.create_ledger(self.ledger, scope_hash=self.scope, budget=1)
 
-    def compile(self, case, *, in_scope=False, permitted=False, approval=None):
+    def compile(
+        self, case, *, proposal=None, in_scope=False, permitted=False, approval=None
+    ):
+        source = admitted_source(case, proposal)
         # Trusted host state, never copied from tool arguments.
         inputs = {"in_scope": in_scope, "permitted": permitted}
         if case == "support":
             inputs["confirmed"] = approval == APPROVAL
         self.inputs.write_bytes(encode(inputs))
-        return facet.compile(
-            ROOT / (case + ".facet"), runtime_input=self.inputs, mode="exec"
-        )
+        # Compile exactly the checked bytes, never reopen a proposal or its directory.
+        with TemporaryDirectory() as work:
+            snapshot = Path(work) / "starter.facet"
+            snapshot.write_bytes(source)
+            return facet.compile(snapshot, runtime_input=self.inputs, mode="exec")
 
     def record(self, raw):
         self.events.append(json.loads(raw))
@@ -87,7 +98,16 @@ class Demo:
             "succeeded" if self.tickets.get(key) == TOOLS["support"][1] else "unknown"
         )
 
-    def bind(self, case, contract):
+    def bind(
+        self, case, *, proposal=None, in_scope=False, permitted=False, approval=None
+    ):
+        contract = self.compile(
+            case,
+            proposal=proposal,
+            in_scope=in_scope,
+            permitted=permitted,
+            approval=approval,
+        )
         name, _ = TOOLS[case]
         scope = {
             "scope_hash": self.scope,
@@ -123,8 +143,7 @@ def main():
             reply = None
             if case == "support" and options.interactive:
                 reply = input(f"Simulated action only. Type '{APPROVAL}' to confirm: ")
-            contract = host.compile(case, in_scope=True, permitted=True, approval=reply)
-            session = host.bind(case, contract)
+            session = host.bind(case, in_scope=True, permitted=True, approval=reply)
             before = len(host.entries)
             try:
                 result = json.loads(session.guarded_invoke(name, encode(args)))

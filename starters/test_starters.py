@@ -8,7 +8,8 @@ from tempfile import TemporaryDirectory
 from unittest.mock import patch
 
 import facet_runtime as facet
-from demo import APPROVAL, ROOT, TOOLS, Demo, encode
+from demo import APPROVAL, TOOLS, Demo, encode
+from registry import ROOT
 
 CLI = ROOT.parents[1] / "facet-compiler/target/release/facet-fct"
 
@@ -47,10 +48,9 @@ class StarterTests(unittest.TestCase):
                     )
 
     def session(self, case, *, permitted=True, approval=None):
-        contract = self.host.compile(
+        return self.host.bind(
             case, in_scope=True, permitted=permitted, approval=approval
         )
-        return self.host.bind(case, contract)
 
     def expect(self, code, function, *args):
         with self.assertRaises(facet.FacetError) as error:
@@ -64,7 +64,7 @@ class StarterTests(unittest.TestCase):
                 request = json.loads(contract.request_bytes())
                 self.assertEqual(request["metadata"]["budget_units"], 512)
                 self.assertEqual(request["tools"], [])
-                self.expect("unavailable_tool", self.host.bind, case, contract)
+                self.expect("unavailable_tool", self.host.bind, case)
         self.assertFalse(self.host.entries)
 
     def test_exposure_is_not_call_permission(self):

@@ -3,6 +3,8 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 ### Added
+- Host-owned source pins, proposal admission tests and explicit legacy
+  migration notes for every historical template.
 - Three standalone preview contracts with a synthetic Python host, CLI
   and native guard checks for access, typed results and duplicate writes.
 - Pinned, non-executing compatibility inventory for the 15 legacy templates

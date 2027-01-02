@@ -47,7 +47,8 @@ each generation. A first error is not an exhaustive diagnosis.
 
 ## Migration catalog
 
-All 15 files need **host redesign**, not just indentation fixes. Across
+**Legacy only: all 15 files below.** None is enrolled in the
+[starter registry](starters/registry.py). All need **host redesign**. Across
 them, the checker finds 184 two-space `cmd` declarations. Sections such
 as `@env`, `@fs`, `@tools` and `@intents` describe work outside the
 portable language. See [the analyzer](starters/analyze.facet) for the
@@ -56,7 +57,7 @@ bounded read. Writing documentation is a separate operation.
 | Template | First boundary to separate from request construction |
 | --- | --- |
 | [Project analysis and docs](agents/agent-project-analyzer-docs.facet) | Supply a read-only project summary; keep file writes separate. |
-| [Project audit](agents/agent-project-audit-refactor.facet) | Validate structured findings independently of running linters or writing reports. |
+| [Project audit](agents/agent-project-audit-refactor.facet) | See [structured review](starters/review.facet) for typed findings, not linter or report execution. |
 | [Architecture](agents/agent-architect-solution.facet) | Produce a design proposal before workspace creation or Git commits. |
 | [Product management](agents/agent-product-manager.facet) | Separate prioritization from delegation and repository writes. |
 | [Software engineering](agents/agent-engineer-software.facet) | Propose a change without applying it or starting CI. |
@@ -68,7 +69,7 @@ bounded read. Writing documentation is a separate operation.
 | [Security review](agents/agent-security-sentinel.facet) | Accept sanitized findings; keep scanner execution and raw reports in the host. |
 | [Observability](agents/agent-sre-observability.facet) | Separate read-only queries from dashboard and alert changes. |
 | [Wasp](agents/agent-wasp.facet) | Separate project planning from installation, migrations and deployment. |
-| [Generator](agents/facet-agent-generator.facet) | Treat generated definitions as proposals. They cannot approve their own tools. |
+| [Generator](agents/facet-agent-generator.facet) | [Proposals need independent review](starters/README.md#generated-proposals). No self-enrollment. |
 | [Orchestrator](orchestrator.facet) | Keep discovery, budgets and delegated permissions in the host. |
 
 The checker labels templates with host commands `needs_redesign` even if a
