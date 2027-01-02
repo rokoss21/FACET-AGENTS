@@ -1,14 +1,22 @@
 # FACET Agents
 
-A catalog of **13 specialist templates, one generator and one orchestrator**.
-Use it to study task boundaries and plan migrations. These files describe
-an earlier host's behavior. They are **not runnable FACET v2 contracts**.
+Try [three runnable starter contracts](starters/README.md) with the Rust
+compiler and its Python binding. Analyze a project snapshot, validate a
+structured review, or see a synthetic ticket escalation denied until you
+confirm the exact action. No model or API keys required.
+
+The starters opt into the **FACET 2.2.0-alpha.12 preview**. The separate
+historical catalog (13 specialists, one generator and one orchestrator)
+documents an earlier host. Those 15 files are **not runnable v2 contracts**.
 
 [Compatibility matrix](compatibility/inventory.json) · [Reproduce the checks](#reproduce-the-checks) · [Original guide](LEGACY.md) · [License](LICENSE)
 
 ## Where to start
 
-- **Building a new agent?** Start with the [Rust compiler](https://github.com/rokoss21/facet-compiler#first-request)
+- **Trying the preview?** Follow the [setup](starters/README.md#run-the-full-example)
+  and run `bash starters/check.sh`. Compare the guard decision to actual
+  handler entries in [the host](starters/demo.py).
+- **Targeting stable FACET 2.1.3?** Start with the [Rust compiler](https://github.com/rokoss21/facet-compiler#first-request)
   and the [production language](https://github.com/rokoss21/facet-standard/blob/main/archive/facet-v2.1.3.md).
   Keep your existing agent loop. Define typed inputs and messages first.
   Let the host register a specific tool, check permission and validate its result.
@@ -42,8 +50,8 @@ each generation. A first error is not an exhaustive diagnosis.
 All 15 files need **host redesign**, not just indentation fixes. Across
 them, the checker finds 184 two-space `cmd` declarations. Sections such
 as `@env`, `@fs`, `@tools` and `@intents` describe work outside the
-portable language. For example, split the analyzer into a bounded host
-read and a request contract. Writing documentation is a separate operation.
+portable language. See [the analyzer](starters/analyze.facet) for the
+bounded read. Writing documentation is a separate operation.
 
 | Template | First boundary to separate from request construction |
 | --- | --- |

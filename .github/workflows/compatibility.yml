@@ -44,3 +44,6 @@ jobs:
         run: |
           python3 -B -m unittest discover -s compatibility -p 'test_*.py' -v
           python3 -IB compatibility/check.py
+      - name: Test starter contracts with the pinned CLI and native Python wheel
+        working-directory: FACET-AGENTS
+        run: bash starters/check.sh

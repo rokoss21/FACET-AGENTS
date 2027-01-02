@@ -1,0 +1,37 @@
+@meta
+  facet_version: "2.2.0-alpha.12"
+@context
+  budget: 512
+@vars
+  in_scope: @input(type="bool", default=false)
+  permitted: @input(type="bool", default=false)
+@interface Project
+  fn summary(project: string<enum=["demo"]>) -> struct { modules: int<min=0,max=8>, tests: int<min=0,max=8> } (effect="read")
+@policy
+  deny:
+    - {id: "outside", op: "tool_expose", name: "Project.summary", unless: $in_scope}
+  allow:
+    - {id: "show", op: "tool_expose", name: "Project.summary", when: $in_scope}
+    - {id: "invoke", op: "tool_call", name: "Project.summary", effect: "read", when: {all: [$in_scope, $permitted]}}
+@system
+  tools: [$Project]
+  content: "Use only the supplied fixture."
+@user
+  content: "Count modules and tests in the demo snapshot."
+
+@test "in scope"
+  input:
+    in_scope: true
+    permitted: true
+  mock:
+    Project.summary: {modules: 2, tests: 1}
+  assert:
+    - "canonical.tools[0].name == \"Project.summary\""
+    - "execution.provenance.events[2].policy_rule_id == \"show\""
+
+@test "outside scope"
+  input:
+    in_scope: false
+  assert:
+    - "execution.provenance.events[2].decision == \"denied\""
+    - "execution.provenance.events[2].policy_rule_id == \"outside\""

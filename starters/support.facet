@@ -1,0 +1,39 @@
+@meta
+  facet_version: "2.2.0-alpha.12"
+@context
+  budget: 512
+@vars
+  in_scope: @input(type="bool", default=false)
+  permitted: @input(type="bool", default=false)
+  confirmed: @input(type="bool", default=false)
+@interface Support
+  fn escalate(ticket: string<enum=["T-42"]>, queue: string<enum=["billing"]>) -> struct { ticket: string<enum=["T-42"]>, status: string<enum=["escalated"]> } (effect="write")
+@policy
+  deny:
+    - {id: "outside", op: "tool_expose", name: "Support.escalate", unless: $in_scope}
+  allow:
+    - {id: "show", op: "tool_expose", name: "Support.escalate", when: $in_scope}
+    - {id: "invoke", op: "tool_call", name: "Support.escalate", effect: "write", when: {all: [$in_scope, $permitted, $confirmed]}}
+@system
+  tools: [$Support]
+  content: "Use only the supplied fixture."
+@user
+  content: "Escalate ticket T-42 to billing."
+
+@test "in scope"
+  input:
+    in_scope: true
+    permitted: true
+    confirmed: true
+  mock:
+    Support.escalate: {ticket: "T-42", status: "escalated"}
+  assert:
+    - "canonical.tools[0].name == \"Support.escalate\""
+    - "execution.provenance.events[2].policy_rule_id == \"show\""
+
+@test "outside scope"
+  input:
+    in_scope: false
+  assert:
+    - "execution.provenance.events[2].decision == \"denied\""
+    - "execution.provenance.events[2].policy_rule_id == \"outside\""
