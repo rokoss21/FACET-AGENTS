@@ -1,0 +1,394 @@
+{
+  "tools": {
+    "facet-lang": {
+      "version": "0.0.2",
+      "revision": "100079e510b919fa619540b52f8eb4a0e6ac36d7",
+      "command": "lint"
+    },
+    "fct": {
+      "version": "0.2.0-alpha.12",
+      "revision": "9c05663159aa534fb1ea62a34dfeb79799db877d",
+      "command": "build"
+    }
+  },
+  "editions": {
+    "legacy": "1.1-draft-r3",
+    "stable": "2.1.3",
+    "preview": "2.2.0-alpha.12"
+  },
+  "templates": [
+    {
+      "path": "agents/agent-architect-solution.facet",
+      "sha256": "2c725b79aebd9e09feb9aa3338e9c0c2c81cf8207e0c20e8903aaabd824efb06",
+      "template_id": "agent.architect.solution.v1.0",
+      "template_version": "1.0.0",
+      "host_commands": 9,
+      "migration": "needs_redesign",
+      "builds": {
+        "legacy": {
+          "status": "fail",
+          "code": "F001",
+          "line": 29
+        },
+        "stable": {
+          "status": "fail",
+          "code": "F003",
+          "line": 9
+        },
+        "preview": {
+          "status": "fail",
+          "code": "F003",
+          "line": 9
+        }
+      }
+    },
+    {
+      "path": "agents/agent-cicd-conductor.facet",
+      "sha256": "b6538a23c5204b9624732a1fa8d82a0749f44e61a0f888f34cc8761426bc91c1",
+      "template_id": "agent.cicd.conductor.v1.0",
+      "template_version": "1.0.0",
+      "host_commands": 17,
+      "migration": "needs_redesign",
+      "builds": {
+        "legacy": {
+          "status": "fail",
+          "code": "F001",
+          "line": 45
+        },
+        "stable": {
+          "status": "fail",
+          "code": "F003",
+          "line": 7
+        },
+        "preview": {
+          "status": "fail",
+          "code": "F003",
+          "line": 7
+        }
+      }
+    },
+    {
+      "path": "agents/agent-engineer-software.facet",
+      "sha256": "2f16944598883916c0bff98b430b501c9cad5b4c986e71819769f1c46e1e88f0",
+      "template_id": "agent.engineer.software.v1.0",
+      "template_version": "1.0.0",
+      "host_commands": 15,
+      "migration": "needs_redesign",
+      "builds": {
+        "legacy": {
+          "status": "fail",
+          "code": "F001",
+          "line": 31
+        },
+        "stable": {
+          "status": "fail",
+          "code": "F003",
+          "line": 9
+        },
+        "preview": {
+          "status": "fail",
+          "code": "F003",
+          "line": 9
+        }
+      }
+    },
+    {
+      "path": "agents/agent-git.facet",
+      "sha256": "71b6debd72f222d17c5efff35fbb0233ac66d81bb56a3b004337796d2c55180b",
+      "template_id": "agent.git.orchestrator.v1.1",
+      "template_version": "1.1",
+      "host_commands": 7,
+      "migration": "needs_redesign",
+      "builds": {
+        "legacy": {
+          "status": "fail",
+          "code": "F001",
+          "line": 29
+        },
+        "stable": {
+          "status": "fail",
+          "code": "F003",
+          "line": 7
+        },
+        "preview": {
+          "status": "fail",
+          "code": "F003",
+          "line": 7
+        }
+      }
+    },
+    {
+      "path": "agents/agent-product-manager.facet",
+      "sha256": "0663e4fcb778da48f5657e3483b3df0e359d9dd4a23c68c49549daacc4f56962",
+      "template_id": "agent.product.manager.v1.0",
+      "template_version": "1.0.0",
+      "host_commands": 7,
+      "migration": "needs_redesign",
+      "builds": {
+        "legacy": {
+          "status": "fail",
+          "code": "F001",
+          "line": 30
+        },
+        "stable": {
+          "status": "fail",
+          "code": "F003",
+          "line": 9
+        },
+        "preview": {
+          "status": "fail",
+          "code": "F003",
+          "line": 9
+        }
+      }
+    },
+    {
+      "path": "agents/agent-project-analyzer-docs.facet",
+      "sha256": "af812d82c0c0311c671f7334d7204a8b42221056643cb37e98ba0d44eddf37c1",
+      "template_id": "agent.docs.pro.v1.0",
+      "template_version": "1.0",
+      "host_commands": 17,
+      "migration": "needs_redesign",
+      "builds": {
+        "legacy": {
+          "status": "fail",
+          "code": "F001",
+          "line": 30
+        },
+        "stable": {
+          "status": "fail",
+          "code": "F001",
+          "line": 261
+        },
+        "preview": {
+          "status": "fail",
+          "code": "F001",
+          "line": 261
+        }
+      }
+    },
+    {
+      "path": "agents/agent-project-audit-refactor.facet",
+      "sha256": "66b2579e4c105c24442f0f06ba568096f0a3cd0e7cd47dd8312656b46769276d",
+      "template_id": "agent.project.audit.refactor.v1.0.0",
+      "template_version": "1.0.0",
+      "host_commands": 15,
+      "migration": "needs_redesign",
+      "builds": {
+        "legacy": {
+          "status": "fail",
+          "code": "F001",
+          "line": 38
+        },
+        "stable": {
+          "status": "fail",
+          "code": "F003",
+          "line": 7
+        },
+        "preview": {
+          "status": "fail",
+          "code": "F003",
+          "line": 7
+        }
+      }
+    },
+    {
+      "path": "agents/agent-qa-tester.facet",
+      "sha256": "b5fc04b93feb8b6d2f010cf4383664a0d959876cfcad9064bf045257209b47a7",
+      "template_id": "agent.qa.tester.v1.0",
+      "template_version": "1.0.0",
+      "host_commands": 14,
+      "migration": "needs_redesign",
+      "builds": {
+        "legacy": {
+          "status": "fail",
+          "code": "F001",
+          "line": 35
+        },
+        "stable": {
+          "status": "fail",
+          "code": "F001",
+          "line": 48
+        },
+        "preview": {
+          "status": "fail",
+          "code": "F001",
+          "line": 48
+        }
+      }
+    },
+    {
+      "path": "agents/agent-refactor-architect.facet",
+      "sha256": "8976710d8de9353f49d004613fa7ac3844c9c1cd67d62f91ac5613369a226798",
+      "template_id": "agent.refactor.architect.v1.0",
+      "template_version": "1.0.0",
+      "host_commands": 25,
+      "migration": "needs_redesign",
+      "builds": {
+        "legacy": {
+          "status": "fail",
+          "code": "F001",
+          "line": 36
+        },
+        "stable": {
+          "status": "fail",
+          "code": "F001",
+          "line": 333
+        },
+        "preview": {
+          "status": "fail",
+          "code": "F001",
+          "line": 333
+        }
+      }
+    },
+    {
+      "path": "agents/agent-security-sentinel.facet",
+      "sha256": "ee4e60a2f1561de70ba2e406a3c18e1a258b9707838dfedaebf34c4e4f8643a2",
+      "template_id": "agent.security.sentinel.v1.0",
+      "template_version": "1.0.0",
+      "host_commands": 14,
+      "migration": "needs_redesign",
+      "builds": {
+        "legacy": {
+          "status": "fail",
+          "code": "F002",
+          "line": 25
+        },
+        "stable": {
+          "status": "fail",
+          "code": "F003",
+          "line": 9
+        },
+        "preview": {
+          "status": "fail",
+          "code": "F003",
+          "line": 9
+        }
+      }
+    },
+    {
+      "path": "agents/agent-sre-observability.facet",
+      "sha256": "d7c5ccad770de2d479dce598532d4286a193356b8da89fd9b47e31696cc5aea1",
+      "template_id": "agent.sre.observability.v1.0",
+      "template_version": "1.0.0",
+      "host_commands": 9,
+      "migration": "needs_redesign",
+      "builds": {
+        "legacy": {
+          "status": "fail",
+          "code": "F002",
+          "line": 25
+        },
+        "stable": {
+          "status": "fail",
+          "code": "F003",
+          "line": 9
+        },
+        "preview": {
+          "status": "fail",
+          "code": "F003",
+          "line": 9
+        }
+      }
+    },
+    {
+      "path": "agents/agent-ssh.facet",
+      "sha256": "e6b47cface8b5a3584973cce95c73fd7f8852c3f2f9f866dc7fadae8bf2e7818",
+      "template_id": "agent.ssh.orchestrator.v1.2.6",
+      "template_version": "1.2.6",
+      "host_commands": 7,
+      "migration": "needs_redesign",
+      "builds": {
+        "legacy": {
+          "status": "fail",
+          "code": "F002",
+          "line": 28
+        },
+        "stable": {
+          "status": "fail",
+          "code": "F003",
+          "line": 7
+        },
+        "preview": {
+          "status": "fail",
+          "code": "F003",
+          "line": 7
+        }
+      }
+    },
+    {
+      "path": "agents/agent-wasp.facet",
+      "sha256": "ec3e7fad6cdf2ea5cc5fc29280ba446de0ae84cffebb98d020eef8ff013db2fe",
+      "template_id": "agent.wasp.universal.v1.3",
+      "template_version": "1.3",
+      "host_commands": 10,
+      "migration": "needs_redesign",
+      "builds": {
+        "legacy": {
+          "status": "fail",
+          "code": "F001",
+          "line": 24
+        },
+        "stable": {
+          "status": "fail",
+          "code": "F003",
+          "line": 7
+        },
+        "preview": {
+          "status": "fail",
+          "code": "F003",
+          "line": 7
+        }
+      }
+    },
+    {
+      "path": "agents/facet-agent-generator.facet",
+      "sha256": "66398232acc40d4497ff291d5f234b19a7d8e6df068c1100cdb66783ff628f44",
+      "template_id": "agent.facet.generator.v2.0",
+      "template_version": "2.0",
+      "host_commands": 11,
+      "migration": "needs_redesign",
+      "builds": {
+        "legacy": {
+          "status": "fail",
+          "code": "F001",
+          "line": 34
+        },
+        "stable": {
+          "status": "fail",
+          "code": "F452"
+        },
+        "preview": {
+          "status": "fail",
+          "code": "F452"
+        }
+      }
+    },
+    {
+      "path": "orchestrator.facet",
+      "sha256": "8a4f025942a9d28d4825e50da1c897d7c158dbcaf11ca6c79d74c5141a720a60",
+      "template_id": "agent.orchestrator.facet.v2.0",
+      "template_version": "2.1.0",
+      "host_commands": 7,
+      "migration": "needs_redesign",
+      "builds": {
+        "legacy": {
+          "status": "fail",
+          "code": "F002",
+          "line": 29
+        },
+        "stable": {
+          "status": "fail",
+          "code": "F003",
+          "line": 7
+        },
+        "preview": {
+          "status": "fail",
+          "code": "F003",
+          "line": 7
+        }
+      }
+    }
+  ]
+}

@@ -3,6 +3,8 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 ### Added
+- Pinned, non-executing compatibility inventory for the 15 legacy templates
+  and migration notes. The original documentation is preserved in LEGACY.md.
 - Initial release of FACET Agents ecosystem
 - FACET Orchestrator v2.1.0 with self-improvement capabilities
 - FACET Agent Generator v2.0 for dynamic agent creation
